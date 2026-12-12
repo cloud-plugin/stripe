@@ -1,0 +1,29 @@
+[package]
+name = "spitzli-stripe-provider"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8.9"
+deadpool-postgres = "0.14.2"
+hex = "0.4"
+hmac = "0.12"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10.9"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }
+tokio-postgres = "0.7.18"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = { version = "2", features = ["serde"] }
+yaml_serde = "0.10"
+zeroize = "1"

@@ -1,0 +1,4 @@
+listen: 127.0.0.1:8790
+environment: test
+stripe_account: acct_REPLACE_WITH_SANDBOX_ACCOUNT
+webhook_secret_file: /run/secrets/stripe/sandbox_webhook
