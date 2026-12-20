@@ -66,6 +66,9 @@ async fn main() -> anyhow::Result<()> {
         .next()
         .context("usage: spitzli-stripe-provider CONFIG.yml")?;
     ensure!(args.next().is_none(), "expected a single config file");
+    if path == "--setup-only" {
+        return setup_only().await;
+    }
     let config = std::fs::read(path).context("cannot read Stripe provider configuration")?;
     // A parse error can include the value an operator accidentally put in YAML.
     let config: Config = yaml_serde::from_slice(&config)
@@ -281,4 +284,37 @@ async fn shutdown() {
         _ = tokio::signal::ctrl_c() => {},
         _ = terminate => {},
     }
+}
+
+/// Provide a truthful connection state before a sandbox profile is provisioned.
+/// No provider, payment, webhook or database endpoint is active in this mode.
+async fn setup_only() -> anyhow::Result<()> {
+    use subtle::ConstantTimeEq;
+    let address: SocketAddr = std::env::var("STRIPE_SETUP_LISTEN")?.parse()?;
+    ensure!(address.ip().is_loopback(), "Stripe setup requires loopback");
+    let key = read_secret(
+        Path::new(
+            &std::env::var_os("STRIPE_SETUP_OPERATOR_FILE")
+                .context("missing operator credential")?,
+        ),
+        b"",
+    )?;
+    ensure!(
+        key.len() == 64 && key.iter().all(u8::is_ascii_hexdigit),
+        "invalid operator credential"
+    );
+    let router=Router::new().route("/healthz",get(||async{StatusCode::NO_CONTENT}))
+        .route("/billing/status",get(move |headers:HeaderMap|async move{
+            let value=headers.get("authorization").and_then(|v|v.as_bytes().strip_prefix(b"Bearer "));
+            if headers.get_all("authorization").iter().count()!=1 || !value.is_some_and(|v|bool::from(v.ct_eq(&key))){
+                return Err(StatusCode::UNAUTHORIZED)
+            }
+            Ok(([("cache-control","no-store")],axum::Json(serde_json::json!({"environment":"test","configured":false,"authorized":false}))))
+        }));
+    let socket = tokio::net::TcpListener::bind(address).await?;
+    tracing::info!(address=%socket.local_addr()?,"Stripe setup only");
+    axum::serve(socket, router)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
 }

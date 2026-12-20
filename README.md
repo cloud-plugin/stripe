@@ -337,3 +337,13 @@ SPITZLI_CORE_E2E=1 to route the test through the locally built Cloud Core
 operator gateway using a fixture identity and disposable Core database. It does not confirm real
 Stripe consent, a sandbox charge, webhook delivery from Stripe or a real
 operator identity.
+
+### Installation before Stripe credentials exist
+
+For a deployment awaiting credentials, start spitzli-stripe-provider with
+the sole argument --setup-only. Set STRIPE_SETUP_LISTEN to a loopback
+socket and STRIPE_SETUP_OPERATOR_FILE to the owner-only file containing
+the operator token. The process exposes a health probe and an authenticated
+connection status only. It accepts no webhooks or payments and makes no
+Stripe requests. Provision the sandbox database and approved credentials
+before replacing that argument with the actual configuration file.

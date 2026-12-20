@@ -1,16 +1,121 @@
+diff --git a/apps/console/account-management.ts b/apps/console/account-management.ts
+index 4433c2ac..3ecf1ffd 100644
+--- a/apps/console/account-management.ts
++++ b/apps/console/account-management.ts
+@@ -1,3 +1,5 @@
++import { customerBilling } from "./billing.js";
++import type { ConsoleConfig, Fetch } from "./auth.js";
+ import { t } from "./i18n.js";
+ import {
+   iamGroupsView, iamProjectTagsView, iamPoliciesView, iamProjectsView, issuedView, organizationView, overview, projectIamView, redeemView, transfersView, workspaceIamView, workspaceView,
+@@ -79,6 +81,7 @@ export async function accountManagement(
+   origin: string,
+   core: Core,
+   expired: () => Response,
++  billing?:ConsoleConfig["customerBilling"], fetcher:Fetch=fetch,
+ ): Promise<Response> {
+   const parts = url.pathname.slice("/account".length).split("/").slice(1);
+   const [scope, resource, action, actor, command] = parts;
+@@ -130,7 +133,7 @@ export async function accountManagement(
+     ]);
+     // Keep the account overview usable while older Core deployments upgrade.
+     const available = organizations.status === 404 ? undefined : await check(organizations).json() as Page<Organization>;
+-    return overview(workspaces, available, url.searchParams, invited);
++    return overview(workspaces, available, url.searchParams, invited,!!billing);
+   }
+ 
+   // The invitation panel is optional: 404 (no invitation, or a Core without customer
+@@ -158,7 +161,7 @@ export async function accountManagement(
+       get<Page<Member>>(path + "/members" + cursor(url, "memberAfter")),
+       get<Page<Invitation>>(path + "/invitations" + cursor(url, "inviteAfter")),
+     ]);
+-    return organizationView(info, workspaces, url.searchParams, members, invitations);
++    return organizationView(info, workspaces, url.searchParams, members, invitations,!!billing);
+   }
+ 
+   async function workspacePage(workspace: string, iam: boolean): Promise<Response> {
+@@ -357,7 +360,15 @@ export async function accountManagement(
+       ? (scope === "organization-invitations" ? "organization" : "workspace") : undefined;
+     const instances = scope === "organizations" && action === "instances"
+       ? (form?: FormData) => instancesPage(core, expired, routeId(resource), parts.slice(3), url, form) : undefined;
++    const invoices=scope==="organizations" && action==="billing" && parts.length===3 && billing
++      ? async(form?:FormData)=>{
++        const org=routeId(resource);
++        const info=await get<Organization>(API+"/organizations/"+org);
++        if(info.id!==org || info.role!=="owner")return fail(403,true);
++        return customerBilling(billing,fetcher,info,form);
++      } : undefined;
+     if (request.method === "GET") {
++      if(invoices)return await invoices();
+       if (instances) return await instances();
+       if (!parts.length) return await overviewPage();
+       if (scope === "iam-projects" && parts.length === 1) {
+@@ -387,6 +398,7 @@ export async function accountManagement(
+     if (request.headers.get("origin") !== origin) return fail(403, true);
+     if (request.headers.get("content-type")?.split(";")[0]?.trim() !== "application/x-www-form-urlencoded") return invalid();
+     const form = await request.formData().catch(invalid);
++    if(invoices)return await invoices(form);
+     if (instances) return await instances(form);
+     if (invitation) return await accept(invitation, form);
+     if (scope === "customer-setup" && resource === "start" && parts.length === 2) {
+diff --git a/apps/console/account-view.ts b/apps/console/account-view.ts
+index e70b9ef7..d132ecb5 100644
+--- a/apps/console/account-view.ts
++++ b/apps/console/account-view.ts
+@@ -1,3 +1,4 @@
++import { gettext } from "../operator/stripe-gettext.js";
+ import { locale, t } from "./i18n.js";
+ import { confirmation, singleLine, empty as emptyState, escaping as e, id, page } from "./view.js";
+ import type { CustomIamRole, IamEffect, IamGroup, IamOptions, IamPolicy, InheritedIamPolicy, ProjectIamTags } from "@spitzli/cloud";
+@@ -133,12 +134,12 @@ function setupSection(setup: CustomerSetup | undefined): string {
+     : `<section><h2>${e(setup.name)}</h2><p>${t("setupHasStarted")}</p><a href="${instances}">${t("viewInstances")}</a></section>`;
+ }
+ 
+-export function overview(workspaces: Page<Workspace>, organizations: Page<Organization> | undefined, current: URLSearchParams, setup?: CustomerSetup): Response {
++export function overview(workspaces: Page<Workspace>, organizations: Page<Organization> | undefined, current: URLSearchParams, setup?: CustomerSetup, billing=false): Response {
+   const nav = `<nav aria-label="${t("account")}"><a href="/account/iam-projects">${t("iamProjectAccess")}</a>
+     <a data-drawer-link href="/account/workspace-invitations/accept">${t("redeemWorkspaceInvitation")}</a>${organizations
+     ? `<a data-drawer-link href="/account/organization-invitations/accept">${t("redeemOrganizationInvitation")}</a><a href="/account/transfers">${t("transfers")}</a>` : ""}</nav>`;
+   const organizationsSection = organizations ? `<section><h2>${t("organizations")}</h2>${linkList(
+-    organizations.items.filter(org => id(org.id)).map(org => `<a href="/account/organizations/${org.id}">${e(org.name)}</a>`),
++    organizations.items.filter(org => id(org.id)).map(org => `<div class="bill-line"><a href="/account/organizations/${org.id}">${e(org.name)}</a>${billing && org.role==="owner"?`<a href="/account/organizations/${org.id}/billing">${gettext("Billing")}</a>`:""}</div>`),
+     t("noOrganizations"),
+   )}${more("/account", organizations.nextCursor, "orgAfter", current)}<details><summary>${t("createOrganization")}</summary>${form("/account/organizations/new", organizationFields(), t("createOrganization"), "actions")}</details></section>` : "";
+   const workspacesSection = `<section><h2>${t("yourWorkspaces")}</h2>${workspaceList(workspaces)}${more("/account", workspaces.nextCursor, "workspaceAfter", current)}${organizations
+@@ -163,7 +164,7 @@ function invitationForm(path: string, roles: readonly Option[]): string {
+   return form(path, labelInput(t("inviteesEmailAddress"), "email", "", "type=email maxlength=254 required") + roleSelect(roles), t("createInvitation"), "actions");
+ }
+ 
+-export function organizationView(org: Organization, workspaces: Page<Workspace>, current: URLSearchParams, members?: Page<Member>, invitations?: Page<Invitation>): Response {
++export function organizationView(org: Organization, workspaces: Page<Workspace>, current: URLSearchParams, members?: Page<Member>, invitations?: Page<Invitation>,billing=false): Response {
+   const path = `/account/organizations/${org.id}`;
+   const owner = org.role === "owner";
+   const canManage = owner || org.role === "admin";
+@@ -186,7 +187,8 @@ export function organizationView(org: Organization, workspaces: Page<Workspace>,
+       ? buttonForm(`${path}/invitations/${item.id}/revoke`, t("revokeInvitation")) : ""}</div>`).join("");
+   const inviteSection = invitations ? `<section><h2>${t("invitations")}</h2>${invitationRows || `<p>${t("noInvitationsYet")}</p>`}${more(path, invitations.nextCursor, "inviteAfter", current)}${canManage
+     ? `<details><summary>${t("inviteMember")}</summary>${invitationForm(path + "/invitations/new", invites)}</details>` : ""}</section>` : "";
+-  return accountPage(org.name, summary + owned + roster + inviteSection +
++  const finance=owner&&billing?`<section><h2>${gettext("Billing")}</h2><a href="${path}/billing">${gettext("Subscriptions and billing history")}</a></section>`:"";
++  return accountPage(org.name, summary + finance + owned + roster + inviteSection +
+     (owner ? `<section><h2>${t("iamPolicies")}</h2><a href="${path}/iam-policies">${t("managePolicies")}</a> <a href="${path}/iam-groups">${t("manageGroups")}</a></section>` : ""));
+ }
+ 
 diff --git a/apps/console/auth.ts b/apps/console/auth.ts
-index 943043e7..64493856 100644
+index 943043e7..648a7cd7 100644
 --- a/apps/console/auth.ts
 +++ b/apps/console/auth.ts
-@@ -6,6 +6,7 @@ import { loadUiPlugins, type UiPluginRegistry } from "./plugin-registry.js";
+@@ -6,6 +6,9 @@ import { loadUiPlugins, type UiPluginRegistry } from "./plugin-registry.js";
  
  export type ConsoleConfig = {
    origin: string;
++  billingInstallation?: string;
++  customerBilling?: {origin:string;tokenFile:string};
 +  stripePlugin?: { origin: string; tokenFile: string };
    basePath?: string; // Operator mount only.
    coreOrigin: string;
    issuer: string;
-@@ -115,6 +116,17 @@ export function loadConfig(file: string): ConsoleConfig {
+@@ -115,6 +118,28 @@ export function loadConfig(file: string): ConsoleConfig {
      accounts = { clientId: account.clientId, scopes: account.scopes,
        registrationOrganization: account.registrationOrganization, registration: account.registration };
    }
@@ -25,23 +130,285 @@ index 943043e7..64493856 100644
 +    }
 +    stripePlugin = { origin: stripe.origin, tokenFile: resolve(dirname(file), stripe.tokenFile) };
 +  }
++  let customerBilling: ConsoleConfig["customerBilling"];
++  if (input.customerBilling !== undefined) {
++    const stripe = input.customerBilling as Record<string, unknown> | null;
++    if (!stripe || typeof stripe.origin !== "string" || typeof stripe.tokenFile !== "string" || !stripe.tokenFile.trim()
++      || Object.keys(stripe).some(k => k !== "origin" && k !== "tokenFile")) throw new Error("Invalid customerBilling");
++    const local = new URL(stripe.origin);
++    if (local.origin !== stripe.origin || local.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(local.hostname)) {
++      throw new Error("Expected an HTTP loopback origin for customerBilling");
++    }
++    customerBilling = { origin: stripe.origin, tokenFile: resolve(dirname(file), stripe.tokenFile) };
++  }
    const origin = exactOrigin(required("origin"), false);
    return {
      origin,
-@@ -124,7 +136,7 @@ export function loadConfig(file: string): ConsoleConfig {
+@@ -124,7 +149,7 @@ export function loadConfig(file: string): ConsoleConfig {
      issuer: exactIssuer(required("issuer")),
      clientId: required("clientId"),
      scopes: required("scopes"),
 -    bind, port, accounts, branding: parseBranding(input.branding),
-+    bind, port, accounts, stripePlugin, branding: parseBranding(input.branding),
++    bind, port, accounts, stripePlugin, customerBilling, billingInstallation: typeof input.billingInstallation==="string" ? input.billingInstallation : undefined, branding: parseBranding(input.branding),
      key: Buffer.from(raw, "hex"),
    };
  }
+diff --git a/apps/console/billing.test.ts b/apps/console/billing.test.ts
+new file mode 100644
+index 00000000..c3133649
+--- /dev/null
++++ b/apps/console/billing.test.ts
+@@ -0,0 +1,57 @@
++import {expect, test} from "bun:test";
++import {mkdtempSync,writeFileSync,rmSync} from "node:fs";
++import {join} from "node:path";
++import {tmpdir} from "node:os";
++import {now,sealCookie,type ConsoleConfig} from "./auth.js";
++import {createConsole} from "./server.js";
++import {chromium} from "playwright";
++
++test("Organization owners see only their own customer projection and cannot select another tenant",async()=>{
++ const dir=mkdtempSync(join(tmpdir(),"customer-billing-"));
++ const tokenFile=join(dir,"token");
++ const token="c".repeat(64);
++ writeFileSync(tokenFile,token,{mode:0o600});
++ const origin="https://console.example", path="/account/organizations/42/billing";
++ const config:ConsoleConfig={origin,issuer:"https://login.example",coreOrigin:"http://127.0.0.1:8080",key:Buffer.alloc(32),
++   bind:"127.0.0.1",port:3000,scopes:"openid",clientId:"product",accounts:{clientId:"account",scopes:"openid"},
++   customerBilling:{origin:"http://127.0.0.1:8792",tokenFile}};
++ const cookie=sealCookie(config,"__Host-spitzli-account-session",{accessToken:"account"},now()+60).split(";")[0]!;
++ let role="owner", count=0;
++ const app=createConsole(config,async(url,init)=>{
++   const headers=new Headers(init?.headers);
++   if(url===config.coreOrigin+"/v1/account/organizations/42"){
++     expect(headers.get("authorization")).toBe("Bearer account");
++     return Response.json({id:"42",role,name:"Team & Co"});
++   }
++   expect(headers.get("authorization")).toBe("Bearer "+token);
++   expect(url.startsWith("http://127.0.0.1:8792/v1/customer/organizations/42")).toBeTrue();
++   count++;
++   if(init?.method==="POST")return Response.json({url:"https://billing.stripe.com/p/session/demo"});
++   return Response.json({subscriptions:[{id:"123",name:"Team <Pro>",interval:"month",amount:900,currency:"eur",
++     status:"active",limits:{seats:8},end:1800000000,portal:true}],
++     invoices:[{name:"Team <Pro>",start:1780000000,end:1790000000,due:1791000000,settled:true,amount:900,currency:"eur"}]});
++ });
++ const browser=await chromium.launch();
++ try{
++   expect((await app(new Request(origin+path))).status).toBe(303);
++   const get=()=>app(new Request(origin+path,{headers:{cookie}}));
++   role="member"; expect((await get()).status).toBe(403); expect(count).toBe(0);
++   role="owner";
++   const body=await (await get()).text();
++   expect(body).toContain("Team &lt;Pro&gt;");expect(body).not.toContain(token);
++   const page=await browser.newPage({viewport:{width:390,height:840}});
++   await page.route("**/*",async route=>{
++     const r=route.request();
++     if(!r.url().startsWith(origin+"/"))return route.abort();
++     const response=await app(new Request(r.url(),{method:r.method(),body:r.postData(),headers:{...r.headers(),cookie,"accept-language":"de"}}));
++     return route.fulfill({status:response.status,headers:Object.fromEntries(response.headers),body:Buffer.from(await response.arrayBuffer())});
++   });
++   await page.goto(origin+path);
++   expect(await page.getByText("Abrechnungsverlauf").count()).toBe(1);
++   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBeTrue();
++   await page.getByRole("button",{name:"Zahlungsdaten verwalten"}).click({timeout:3000});
++   await page.getByRole("link",{name:"Weiter zu Stripe"}).waitFor({timeout:3000});
++   role="member";
++   expect((await app(new Request(origin+path,{method:"POST",headers:{cookie,origin},body:new URLSearchParams("action=portal")}))).status).toBe(403);
++ } finally {await browser.close();rmSync(dir,{recursive:true,force:true})}
++});
+diff --git a/apps/console/billing.ts b/apps/console/billing.ts
+new file mode 100644
+index 00000000..3546349c
+--- /dev/null
++++ b/apps/console/billing.ts
+@@ -0,0 +1,73 @@
++import { randomBytes } from "node:crypto";
++import type { ConsoleConfig, Fetch } from "./auth.js";
++import { locale } from "./i18n.js";
++import { escaping as e, fail, id, page, resourceTable } from "./view.js";
++import { gettext } from "../operator/stripe-gettext.js";
++import { tokenFile } from "./service-token.js";
++import type { Organization } from "./account-view.js";
++
++type Plan = { id:string; name:string; status:string; end?:number; trial_until?:number; cancel_at?:number;
++  currency:string; amount:number|null; interval:string; limits:Record<string,number>; checkout:boolean; portal:boolean };
++type Invoice = { name:string; start:number; end:number; due:number; settled:boolean; amount:number; currency:string };
++type Summary = {subscriptions:Plan[]; invoices:Invoice[]};
++
++function money(amount:number, currency:string) {
++  if (!Number.isSafeInteger(amount) || !/^[a-z]{3}$/.test(currency)) throw new Error("Invalid price");
++  const format = new Intl.NumberFormat(locale(), {style:"currency",currency});
++  return format.format(amount / 10 ** (format.resolvedOptions().maximumFractionDigits ?? 2));
++}
++const day = (s:number) => new Intl.DateTimeFormat(locale(), {dateStyle:"medium",timeZone:"UTC"}).format(s*1000);
++
++function planCard(p:Plan,path:string) {
++  const states: Record<string,string> = {active:gettext("Active"), trial:gettext("Trial"), unconfirmed:gettext("Pending payment"),
++    expired:gettext("Expired"), cancelled:gettext("Cancelled"), suspended:gettext("Suspended"),
++    past_due:gettext("Past due"), disabled:gettext("Disabled")};
++  const action = (name:string, label:string) => `<form method="post" action="${path}">
++    <input type="hidden" name="operation_id" value="${randomBytes(16).toString("hex")}">
++    <input type="hidden" name="subscription" value="${e(p.id)}">
++    <button name="action" value="${name}" type="submit">${label}</button></form>`;
++  const due = p.cancel_at ? gettext("Ends on") : p.status==="trial" ? gettext("Trial ends") : gettext("Period ends");
++  const end = p.cancel_at || (p.status==="trial" ? p.trial_until : p.end);
++  const interval = p.interval==="month"?gettext("Monthly"):p.interval==="year"?gettext("Yearly"):gettext("One-time");
++  return `<section class="bill-plan"><div class="bill-line"><h2>${e(p.name)}</h2>
++    <span class="bill-state" data-on="${p.status==="active" || p.status==="trial"}">${e(Object.hasOwn(states,p.status)?states[p.status]!:p.status)}</span></div>
++    <div class="bill-facts"><div><small>${gettext("Billing cycle")}</small><strong>${interval}${p.amount===null?"":" · "+money(p.amount,p.currency)}</strong></div>
++    ${end?`<div><small>${due}</small><strong>${day(end)}</strong></div>`:""}
++    ${Object.entries(p.limits).map(([k,v])=>`<div><small>${e(k)}</small><strong>${e(String(v))}</strong></div>`).join("")}</div>
++    <div class="actions">${p.checkout?action("checkout",gettext("Open test checkout")):""}${p.portal?action("portal",gettext("Manage payment details")):""}</div></section>`;
++}
++export async function customerBilling(config:NonNullable<ConsoleConfig["customerBilling"]>,fetcher:Fetch,org:Organization,form?:FormData) {
++  if (org.role!=="owner" || !id(org.id)) return fail(403,true);
++  const path="/account/organizations/"+org.id+"/billing";
++  const parent={href:"/account/organizations/"+org.id,label:org.name};
++  const title=gettext("Billing");
++  try {
++    const headers={authorization:"Bearer "+await tokenFile(config.tokenFile),"content-type":"application/json"};
++    const base=config.origin+"/v1/customer/organizations/"+org.id;
++    if(form){
++      const action=form.get("action"), subscription=form.get("subscription"), operation_id=form.get("operation_id");
++      if((action!=="checkout" && action!=="portal") || typeof subscription!=="string" || !id(subscription) ||
++         typeof operation_id!=="string" || !/^[a-f0-9]{32}$/.test(operation_id) ||
++         ["action","subscription","operation_id"].some(k=>form.getAll(k).length!==1)) return fail(400,true);
++      const r=await fetcher(base+"/"+action,{method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(65000),body:JSON.stringify({subscription,operation_id})});
++      if(!r.ok) throw new Error("Session unavailable");
++      const link=new URL((await r.json() as {url:string}).url);
++      const expected=action==="portal"?"https://billing.stripe.com":"https://checkout.stripe.com";
++      if(link.origin!==expected || link.username || link.password) return fail(503,true);
++      return page(title,`<section><h2>${gettext("Continue securely")}</h2><p>${gettext("This private link is for your session only.")}</p>
++        <a class="sz-button" data-variant="primary" rel="noreferrer" href="${e(link.href)}">${gettext("Continue to Stripe")}</a></section>`,200,{parent:{href:path,label:title}});
++    }
++    const r=await fetcher(base,{headers,redirect:"error",signal:AbortSignal.timeout(6000)});
++    if(!r.ok)throw new Error("Billing unavailable");
++    const {subscriptions,invoices}=await r.json() as Summary;
++    return page(title,`<p class="notice">${e(org.name)}</p>
++      ${subscriptions.length?subscriptions.map(p=>planCard(p,path)).join(""):`<section><h2>${gettext("No plan assigned")}</h2><p>${gettext("Your subscription will appear here once a plan is assigned to this organization.")}</p></section>`}
++      <section><h2>${gettext("Billing history")}</h2>${invoices.length?resourceTable(
++        [gettext("Plan"),gettext("Period"),gettext("Amount"),gettext("Payment")],
++        invoices.map(i=>[e(i.name),day(i.start)+" – "+day(i.end),money(i.amount,i.currency),i.settled?gettext("Paid"):gettext("Due")+" "+day(i.due)])
++      ):`<p class="notice">${gettext("No billing records yet.")}</p>`}</section>`,200,{parent});
++  } catch {
++    return page(title,`<section><p role="alert">${gettext("Billing is temporarily unavailable. Check your subscription before retrying.")}</p>
++      <a href="${path}">${gettext("Refresh billing")}</a></section>`,503,{parent});
++  }
++}
+diff --git a/apps/console/console.css b/apps/console/console.css
+index 8ac2d016..ad3f3c06 100644
+--- a/apps/console/console.css
++++ b/apps/console/console.css
+@@ -265,3 +265,29 @@ main details + .sz-dialog-trigger { display: flex; width: fit-content; margin-to
+     position-try-fallbacks: flip-block
+   }
+ }
++
++.bill-line {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 24px}
++.bill-line h2,.bill-line p {margin:0}
++.bill-state {display:inline-flex;align-items:center;gap:7px;padding:5px 10px;font:var(--sz-small-strong);border-radius:6px;background:var(--bg);color:var(--muted)}
++.bill-state::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
++.bill-state[data-on=true]{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--panel))}
++.bill-plan{padding:clamp(16px,3vw,28px);border-top:3px solid var(--accent)}
++.bill-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:20px;margin-top:20px;padding:18px 0;border-top:1px solid var(--border)}
++.bill-facts strong{display:block;font:var(--sz-body-strong);margin-top:5px;font-variant-numeric:tabular-nums}
++.bill-facts small{display:block;margin:0;color:var(--muted)}
++.bill-plan .actions:empty{display:none}
++.bill-plan .actions form{margin:0}
++.bill-step{display:flex;align-items:flex-start;gap:14px;padding-block:16px;border-top:1px solid var(--border)}
++.bill-step b{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;color:var(--accent);background:var(--bg)}
++.bill-step p{margin:4px 0 0;max-width:62ch;color:var(--muted)}
++.bill-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:16px;margin-block:16px}
++.bill-controls input[type=number]{width:100%;max-width:none}
++.bill-controls label{display:grid;align-content:start;gap:6px}
++.bill-details{margin-top:20px}
++.bill-details textarea{width:100%;max-width:none;font:13px/1.6 ui-monospace,monospace;tab-size:2}
++.bill-details pre{overflow:auto;max-height:360px;white-space:pre-wrap}
++@media(max-width:600px){.bill-plan .actions,.bill-plan .actions form,.bill-plan .actions button {width:100%}.bill-facts {grid-template-columns:1fr 1fr}.bill-line a{max-width:100%}}
++.portal-welcome > p:first-child {font-size:1.04rem;line-height:1.6;margin-bottom:24px}
++.portal-welcome .notice {margin-top:20px;line-height:1.6}
++.bill-details details {margin-top:16px}
++.bill-details textarea {min-height:180px;padding:14px}
+diff --git a/apps/console/i18n.ts b/apps/console/i18n.ts
+index baa1833c..236d02de 100644
+--- a/apps/console/i18n.ts
++++ b/apps/console/i18n.ts
+@@ -9,7 +9,7 @@ export type MessageKey = keyof typeof de;
+ 
+ export type Shell = {
+   path: string; icons: string; theme: string; operator: boolean; accounts: boolean; updates: boolean;
+-  branding?: Branding; locale: Locale;
++  branding?: Branding; billing?: boolean; locale: Locale;
+ };
+ export const context = new AsyncLocalStorage<Shell>();
+ 
+diff --git a/apps/console/server.ts b/apps/console/server.ts
+index 23bc47a3..46b62ac3 100644
+--- a/apps/console/server.ts
++++ b/apps/console/server.ts
+@@ -1,3 +1,4 @@
++import { gettext } from "../operator/stripe-gettext.js";
+ import { preferenceCookies } from "./preferences.js";
+ import { settingsPage } from "./settings.js";
+ import { t } from "./i18n.js";
+@@ -346,7 +347,7 @@ export function createConsole(config: ConsoleConfig, fetcher: Fetch = fetch) {
+     return go(linkPath, clearCookie(GITHUB_LINK));
+   }
+ 
+-  return withShell({ branding: config.branding, operator: false, accounts: !!accountFlow, updates: false }, async (request: Request): Promise<Response> => {
++  return withShell({ branding: config.branding, fallbackLocale: p=>config.customerBilling && (p==="/account" || p.startsWith("/account/organizations/")) ? "en" : undefined, operator: false, accounts: !!accountFlow, updates: false }, async (request: Request): Promise<Response> => {
+     try {
+       const url = new URL(request.url);
+       const path = url.pathname;
+@@ -371,6 +372,11 @@ export function createConsole(config: ConsoleConfig, fetcher: Fetch = fetch) {
+           headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+         });
+         if (path === "/") {
++          if (accountFlow && config.branding && config.customerBilling) {
++            return page(gettext("Customer portal"),`<section class="portal-welcome"><p>${gettext("Manage your organization, open your applications and review your subscriptions.")}</p>
++              <a class="sz-button" data-variant="primary" href="/account">${t("signIn")}</a>
++              <p class="notice">${gettext("New here? Use the invitation sent to your email address to set up your account.")}</p></section>`);
++          }
+           const signUp = registration ? `<a href="/register">${t("createAccount")}</a>` : "";
+           const account = accountFlow ? `<a class="sz-button" data-variant="primary" href="/account">${t("backToAccount")}</a>` : "";
+           return page(accountFlow ? t("signIn") : t("openApp"), `<nav>${account}${signUp}${config.branding ? "" : `<a href="${PUBLIC_DOCS}">${t("apiReference")}</a>`}</nav><section><form action="/open"><label for="project">${t("projectID")}</label><input id="project" name="project" inputmode="numeric" pattern="[1-9][0-9]{0,18}" required><label for="app">${t("appID")}</label><input id="app" name="app" inputmode="numeric" pattern="[1-9][0-9]{0,18}" required><button type="submit"${accountFlow ? ' class="secondary"' : ""}>${t("openApp")}</button></form></section>`);
+@@ -402,7 +408,7 @@ export function createConsole(config: ConsoleConfig, fetcher: Fetch = fetch) {
+         if (!account) return go("/account/sign-in");
+         return await accountManagement(request, url, config.origin,
+           (apiPath, method, data) => core(account, apiPath, method, data),
+-          () => go("/account/sign-in", clearCookie(ACCOUNT_SESSION)));
++          () => go("/account/sign-in", clearCookie(ACCOUNT_SESSION)), config.customerBilling, fetcher);
+       }
+       const plugin = pluginTarget(path);
+       if (plugin) {
+diff --git a/apps/console/service-token.ts b/apps/console/service-token.ts
+new file mode 100644
+index 00000000..2a8623c9
+--- /dev/null
++++ b/apps/console/service-token.ts
+@@ -0,0 +1,12 @@
++import { open } from 'node:fs/promises';
++import { constants } from 'node:fs';
++export async function tokenFile(path: string) {
++  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
++  try {
++    const info = await handle.stat();
++    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 66) throw new Error('Invalid operator service token file');
++    const token = (await handle.readFile('utf8')).trimEnd();
++    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid operator service token');
++    return token;
++  } finally { await handle.close(); }
++}
 diff --git a/apps/console/view.ts b/apps/console/view.ts
-index 640f4e62..5b4bafa1 100644
+index 640f4e62..3d0595e8 100644
 --- a/apps/console/view.ts
 +++ b/apps/console/view.ts
-@@ -53,7 +53,7 @@ const styles = designStyles();
+@@ -1,3 +1,4 @@
++import { gettext } from "../operator/stripe-gettext.js";
+ import { preferences } from "./preferences.js";
+ import { context, locale, requestLocale, t, type MessageKey, type Shell } from "./i18n.js";
+ import { dialogScript } from "./dialogs.js";
+@@ -53,7 +54,7 @@ const styles = designStyles();
  
  // Keep the active route and deployment scoped to this request, including
  // nested error views and concurrent Console/operator handlers.
@@ -50,7 +417,7 @@ index 640f4e62..5b4bafa1 100644
    const branding = parseBranding(settings.branding);
    const css = styles + brandStyles(branding);
    const icons = faviconAssets(branding);
-@@ -68,7 +68,7 @@ export function withShell(settings: Omit<Shell, "path" | "icons" | "locale" | "t
+@@ -68,7 +69,7 @@ export function withShell(settings: Omit<Shell, "path" | "icons" | "locale" | "t
          }));
        }
      }
@@ -59,6 +426,16 @@ index 640f4e62..5b4bafa1 100644
    };
  }
  
+@@ -147,6 +148,9 @@ function shell(content: string, error: boolean, { parent, logout }: PageOptions)
+     ["/setup", "settings", "Installation"], ["/customers", "members", t("customers")], ["/offerings", "projects", t("offerings")],
+     ["/instances", "app", t("instances")], ["/identity", "security", t("identity")], ["/plugins", "integrations", "Plugins"],
+   ] : customerLinks(path, !!accounts, !!branding);
++  if (operator && context.getStore()?.billing) {
++    links.push(["/plugins/billing/manage","usage",gettext("Billing")],["/plugins/stripe/connect","integrations","Stripe"]);
++  }
+   if (operator && updates) links.push(["/updates", "usage", "Updates"]);
+   if (operator) links.push(["/docs", "docs", t("operatorAPI")]);
+   links.push([operator ? "/settings" : "/account/settings", "profile", t("accountSettings")]);
 diff --git a/apps/operator/README.md b/apps/operator/README.md
 index 012d5f6d..e4cbd7ec 100644
 --- a/apps/operator/README.md
@@ -147,10 +524,10 @@ index 012d5f6d..e4cbd7ec 100644
 +is compiled from the MO file and bundled into the operator.
 diff --git a/apps/operator/billing.test.ts b/apps/operator/billing.test.ts
 new file mode 100644
-index 00000000..ed51d0d5
+index 00000000..748188d2
 --- /dev/null
 +++ b/apps/operator/billing.test.ts
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,138 @@
 +import { expect, test } from "bun:test";
 +import { randomBytes } from "node:crypto";
 +import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -275,12 +652,26 @@ index 00000000..ed51d0d5
 +    expect(await f.writes[0]!.json()).toEqual(input);
 +  } finally {await browser.close();f.remove();}
 +});
++
++test("Guided billing settings preserve provider selections and check revisions",async()=>{
++ const f=fixture("/operator");
++ try{
++   const data={action:"preferences",confirm:"preferences",terms:"21",grace:"5",version:"6",enabled:"on"};
++   expect((await f.post({...data,version:"5"})).status).toBe(409);
++   expect((await f.post({...data,terms:"400"})).status).toBe(400);
++   expect((await f.post({...data,confirm:""})).status).toBe(403);
++   expect(f.writes).toHaveLength(0);
++   expect((await f.post(data)).status).toBe(303);
++   const payload=await f.writes[0]!.json() as {data:unknown};
++   expect(payload.data).toEqual({...settings,invoice_terms_days:21,grace_days:5});
++ }finally{f.remove()}
++});
 diff --git a/apps/operator/billing.ts b/apps/operator/billing.ts
 new file mode 100644
-index 00000000..e36f0d50
+index 00000000..abd1a6d4
 --- /dev/null
 +++ b/apps/operator/billing.ts
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,216 @@
 +import { randomBytes } from "node:crypto";
 +import type { ConsoleConfig, Fetch } from "../console/auth.js";
 +import { escaping as e, fail, go, page } from "../console/view.js";
@@ -338,10 +729,39 @@ index 00000000..e36f0d50
 +    <input type="hidden" name="action" value="${e(method)}">`;
 +}
 +
++function dashboard(policy:Policy,revision:number,snapshot:Data|undefined,csrf:string, stripe:boolean) {
++  const data = isObject(snapshot?.result) ? snapshot.result : {};
++  const cfg = isObject(data.settings) ? data.settings : undefined;
++  const count = (v:unknown) => isObject(v) ? Object.keys(v).length : 0;
++  const enabled = policy.enabled && cfg?.enabled===true;
++  const numbers = [[gettext("Billing accounts"),data.accounts],[gettext("Plans"),data.offers],
++    [gettext("Subscriptions"),data.subscriptions],[gettext("Billing records"),data.invoices]] as const;
++  const metric = numbers.map(([label,rows])=>`<div><small>${label}</small><strong>${rows===undefined?"—":count(rows)}</strong></div>`).join("");
++  const edit = snapshot && policy.actions.includes("configure") ? `${formStart(csrf,revision,"preferences")}
++    <input type="hidden" name="version" value="${e(String(snapshot.revision))}">
++    <div class="bill-controls">
++      <label>${gettext("Payment term in days")}<input type="number" min="0" max="365" name="terms" required value="${e(String(cfg?.invoice_terms_days??14))}"></label>
++      <label>${gettext("Grace period in days")}<input type="number" min="0" max="365" name="grace" required value="${e(String(cfg?.grace_days??3))}"></label>
++    </div><label><input type="checkbox" name="enabled"${enabled?" checked":""}>${gettext("Enable billing")}</label>
++    <p class="notice">${gettext("Disabling billing suspends subscriber access. It does not cancel payment agreements.")}</p>
++    <label><input type="checkbox" required name="confirm" value="preferences">${gettext("Apply to this installation")}</label>
++    <button type="submit">${gettext("Save settings")}</button></form>`:"";
++  return `<section class="bill-plan"><div class="bill-line"><h2>${gettext("Billing overview")}</h2><span class="bill-state" data-on="${enabled}">${enabled?gettext("Enabled"):gettext("Disabled")}</span></div>
++    ${snapshot?`<div class="bill-facts">${metric}</div>`:`<p class="notice">${gettext("Approve the installation policy first. Billing remains off until you enable it in settings.")}</p>`}
++    <nav>${stripe?`<a href="/plugins/stripe/connect">${gettext("Stripe sandbox")}</a>`:""}
++    ${["snapshot","invoices","audit"].filter(a=>policy.enabled&&policy.actions.includes(a)).map(a=>`<a href="${billingPath}?method=${a}#operations">${a==="snapshot"?gettext("Overview"):a==="audit"?gettext("Activity"):gettext("Billing records")}</a>`).join("")}</nav>
++    ${edit}</section>`;
++}
++
 +function policyPanel(policy: Policy, revision: number, csrf: string) {
 +  return `<section><h2>${gettext("Installation policy")}</h2>
 +    <p>${policy.enabled ? gettext("Enabled") : gettext("Disabled")} · ${gettext("Policy revision")} ${revision}</p>
-+    <details${revision === 0 ? " open" : ""}><summary>${gettext("Edit policy")}</summary>
++    ${!revision && policy.installation_id?`<p>${gettext("Start with account and invoice management. No payment provider or paid subscription is activated by this step.")}</p>
++    ${formStart(csrf,revision,"policy")}
++    <input type="hidden" name="input" value="${e(JSON.stringify({...policy,enabled:true,actions:["describe","snapshot","audit","configure","register_account","publish_offer","quote","subscribe","change_plan","cancel","record_usage","add_credit","close_period","invoices","settle_invoice","entitlement"]}))}">
++    <label><input type="checkbox" required name="confirm" value="policy">${gettext("Allow billing administration for this installation using fresh MFA.")}</label>
++    <button type="submit">${gettext("Set up billing")}</button></form>`:""}
++    <details${!revision&&!policy.installation_id?" open":""}><summary>${gettext("Edit policy")}</summary>
 +    <p>${gettext("Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision.")}</p>
 +    ${formStart(csrf, revision, "policy")}
 +    <label>${gettext("Policy JSON")}<textarea name="input" required rows="14" spellcheck="false">${pretty(policy)}</textarea></label>
@@ -395,7 +815,7 @@ index 00000000..e36f0d50
 +    if (!response.ok) return failed();
 +    const doc = await response.json() as {revision: number; policy: Policy | null};
 +    const revision = doc.revision;
-+    const policy = doc.policy ?? initial;
++    const policy = doc.policy ?? { ...initial, installation_id:config.billingInstallation??"" };
 +    if (!Number.isSafeInteger(revision) || revision < 0 || response.headers.get("etag") !== `"${revision}"`
 +      || typeof policy.enabled !== "boolean" || !Array.isArray(policy.actions)
 +      || !policy.actions.every(a => typeof a === "string" && actionName.test(a))
@@ -403,6 +823,19 @@ index 00000000..e36f0d50
 +    const get = (key: string) => form?.getAll(key).length === 1 ? form.get(key) : undefined;
 +    const method = get("action"), raw = get("input");
 +    if (form && get("policy_revision") !== String(revision)) return conflict();
++    if(form && method==="preferences"){
++      if(!policy.enabled || !["snapshot","configure"].every(a=>policy.actions.includes(a)) || get("confirm")!=="preferences")return fail(403);
++      const current=await call("snapshot","{}");
++      if(!current.ok)return failed();
++      const doc=await current.json() as Data;
++      if(!Number.isSafeInteger(doc.revision)||String(doc.revision)!==get("version")||!isObject(doc.result))return conflict();
++      const terms=get("terms"),grace=get("grace");
++      if([terms,grace].some(n=>typeof n!=="string"||!/^\d{1,3}$/.test(n)||Number(n)>365))return fail(400);
++      const data={...(isObject(doc.result.settings)?doc.result.settings:{providers:[]}),enabled:get("enabled")==="on",
++        invoice_terms_days:Number(terms),grace_days:Number(grace)};
++      const saved=await call("configure", JSON.stringify({operation_id:randomBytes(16).toString("hex"),expected_revision:doc.revision,data}));
++      return saved.ok?go(billingPath+"?saved=1"):saved.status===409?conflict():failed();
++    }
 +    if (form && (typeof method !== "string" || typeof raw !== "string" || !parseInput(raw)))
 +      return problem(400, gettext("Enter a JSON object without credentials or unsafe numbers."));
 +    if (form && method === "policy") {
@@ -445,17 +878,19 @@ index 00000000..e36f0d50
 +      message = `<section><h2>${gettext("Result")} · ${e(method)}</h2><pre>${pretty(safe(await result.json()))}</pre></section>`;
 +
 +    }
-+    if (Object.hasOwn(actions, selected) && !readOnly.has(selected) && Object.hasOwn(actions, "snapshot")) {
++    if (Object.hasOwn(actions, "snapshot")) {
 +      const current = await call("snapshot", "{}");
 +      if (current.ok) snapshot = await current.json() as Data;
 +    }
-+    return page(title(), policyPanel(policy, revision, session.csrf) + message
-+      + actionPanel(actions, providers, typeof method === "string" ? method : selected, revision, session.csrf, snapshot), 200, parent());
++    return page(title(), (url.searchParams.get("saved")==="1"?`<p role="status">${gettext("Billing settings saved.")}</p>`:"") +
++      dashboard(policy,revision,snapshot,session.csrf,!!config.stripePlugin) +
++      '<div class="bill-details" id="operations">'+policyPanel(policy, revision, session.csrf) + message
++      + actionPanel(actions, providers, typeof method === "string" ? method : selected, revision, session.csrf, snapshot)+"</div>", 200, parent());
 +  } catch { return failed(); }
 +}
 diff --git a/apps/operator/locale/compile.py b/apps/operator/locale/compile.py
 new file mode 100644
-index 00000000..8e64e494
+index 00000000..423f1a4e
 --- /dev/null
 +++ b/apps/operator/locale/compile.py
 @@ -0,0 +1,29 @@
@@ -474,7 +909,7 @@ index 00000000..8e64e494
 +    mo = Path(work) / "de.mo"
 +    run("xgettext", "--language=TypeScript", "--from-code=UTF-8", "--keyword=",
 +        "--keyword=gettext", "--no-wrap", "--omit-header",
-+        "-o", "stripe.pot", "../stripe.ts", "../stripe-products.ts", "../stripe-configuration.ts", "../billing.ts", "../server.ts")
++        "-o", "stripe.pot", "../stripe.ts", "../stripe-products.ts", "../stripe-configuration.ts", "../billing.ts", "../server.ts", "../../console/billing.ts", "../../console/account-view.ts", "../../console/server.ts", "../../console/view.ts")
 +    pot = root / "stripe.pot"
 +    pot.write_text('msgid ""\nmsgstr ""\n"Content-Type: text/plain; charset=UTF-8\\n"\n\n' + pot.read_text())
 +    run("msgmerge", "--quiet", "--no-fuzzy-matching", "--no-wrap", "--update",
@@ -490,10 +925,10 @@ index 00000000..8e64e494
 +        + json.dumps(catalog, ensure_ascii=False, indent=2) + " as const;\n")
 diff --git a/apps/operator/locale/de.po b/apps/operator/locale/de.po
 new file mode 100644
-index 00000000..65046c43
+index 00000000..744d4c96
 --- /dev/null
 +++ b/apps/operator/locale/de.po
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,618 @@
 +msgid ""
 +msgstr ""
 +"Project-Id-Version: stripe 0.1.0\n"
@@ -534,7 +969,7 @@ index 00000000..65046c43
 +msgid "Revoke access"
 +msgstr "Zugriff widerrufen"
 +
-+#: ../stripe.ts:35 ../stripe.ts:127
++#: ../stripe.ts:35 ../stripe.ts:138
 +msgid "Connect Stripe"
 +msgstr "Stripe verbinden"
 +
@@ -546,7 +981,8 @@ index 00000000..65046c43
 +msgid "Stripe could not confirm the change. Check the connection status and try again."
 +msgstr "Stripe konnte die Änderung nicht bestätigen. Prüfe den Verbindungsstatus und versuche es erneut."
 +
-+#: ../stripe.ts:37 ../stripe.ts:136 ../stripe-products.ts:102 ../server.ts:73
++#: ../stripe.ts:37 ../stripe.ts:93 ../stripe.ts:147 ../stripe-products.ts:102
++#: ../billing.ts:77 ../server.ts:73
 +msgid "Stripe sandbox"
 +msgstr "Stripe-Sandbox"
 +
@@ -574,7 +1010,7 @@ index 00000000..65046c43
 +msgid "Stripe settings saved."
 +msgstr "Stripe-Einstellungen gespeichert."
 +
-+#: ../stripe.ts:47
++#: ../stripe.ts:47 ../billing.ts:74
 +msgid "Save settings"
 +msgstr "Einstellungen speichern"
 +
@@ -586,15 +1022,57 @@ index 00000000..65046c43
 +msgid "Enable customer portal"
 +msgstr "Kundenportal aktivieren"
 +
-+#: ../stripe.ts:127
++#: ../stripe.ts:94
++msgid "Setup required"
++msgstr "Einrichtung erforderlich"
++
++#: ../stripe.ts:95
++msgid "Test payments are off. No Stripe account is connected."
++msgstr "Testzahlungen sind deaktiviert. Es ist kein Stripe-Konto verbunden."
++
++#: ../stripe.ts:96
++msgid "Prepare a sandbox profile"
++msgstr "Sandbox-Profil vorbereiten"
++
++#: ../stripe.ts:96
++msgid "Mount a test API key and a webhook signing secret on the payment service. Never paste secrets into the portal."
++msgstr "Hinterlege einen Test-API-Schlüssel und das Signaturgeheimnis für Webhooks beim Zahlungsdienst. Gib im Portal keine geheimen Schlüssel ein."
++
++#: ../stripe.ts:97
++msgid "Choose your connection"
++msgstr "Verbindung auswählen"
++
++#: ../stripe.ts:97
++msgid "Use a direct account for Managed Payments. For Connect, register this callback URL in Stripe."
++msgstr "Verwende für Managed Payments ein direktes Konto. Für Connect hinterlegst du diese Rückrufadresse bei Stripe."
++
++#: ../stripe.ts:99
++msgid "Verify the connection"
++msgstr "Verbindung prüfen"
++
++#: ../stripe.ts:99
++msgid "After the profile is installed, reload this page to connect Stripe and enable the checkout or customer portal."
++msgstr "Lade diese Seite nach der Einrichtung des Profils neu. Dann kannst du Stripe verbinden und den Checkout oder das Kundenportal aktivieren."
++
++#: ../stripe.ts:100
++msgid "Check connection"
++msgstr "Verbindung prüfen"
++
++#: ../stripe.ts:101 ../billing.ts:15 ../server.ts:72
++#: ../../console/billing.ts:43 ../../console/account-view.ts:142
++#: ../../console/account-view.ts:190 ../../console/view.ts:152
++msgid "Billing"
++msgstr "Abrechnung"
++
++#: ../stripe.ts:138
 +msgid "Approve read and write access at Stripe within ten minutes."
 +msgstr "Bestätige den Lese- und Schreibzugriff bei Stripe innerhalb von zehn Minuten."
 +
-+#: ../stripe.ts:128
++#: ../stripe.ts:139 ../../console/billing.ts:58
 +msgid "Continue to Stripe"
 +msgstr "Weiter zu Stripe"
 +
-+#: ../stripe.ts:136
++#: ../stripe.ts:147
 +msgid "The Stripe plugin is unavailable."
 +msgstr "Das Stripe-Plugin ist nicht erreichbar."
 +
@@ -750,10 +1228,6 @@ index 00000000..65046c43
 +msgid "Stripe did not confirm the configuration. Check the current revision before retrying."
 +msgstr "Stripe hat die Konfiguration nicht bestätigt. Prüfe vor einem erneuten Versuch die aktuelle Version."
 +
-+#: ../billing.ts:15 ../server.ts:72
-+msgid "Billing"
-+msgstr "Abrechnung"
-+
 +#: ../billing.ts:43
 +msgid "Review billing"
 +msgstr "Abrechnung prüfen"
@@ -766,115 +1240,319 @@ index 00000000..65046c43
 +msgid "Sign in again"
 +msgstr "Erneut anmelden"
 +
-+#: ../billing.ts:59
-+msgid "Installation policy"
-+msgstr "Installationsrichtlinie"
++#: ../billing.ts:63
++msgid "Billing accounts"
++msgstr "Abrechnungskonten"
 +
-+#: ../billing.ts:60
++#: ../billing.ts:63
++msgid "Plans"
++msgstr "Tarife"
++
++#: ../billing.ts:64
++msgid "Subscriptions"
++msgstr "Abonnements"
++
++#: ../billing.ts:64 ../billing.ts:78
++msgid "Billing records"
++msgstr "Abrechnungen"
++
++#: ../billing.ts:69
++msgid "Payment term in days"
++msgstr "Zahlungsziel in Tagen"
++
++#: ../billing.ts:70
++msgid "Grace period in days"
++msgstr "Kulanzfrist in Tagen"
++
++#: ../billing.ts:71
++msgid "Enable billing"
++msgstr "Abrechnung aktivieren"
++
++#: ../billing.ts:72
++msgid "Disabling billing suspends subscriber access. It does not cancel payment agreements."
++msgstr "Beim Deaktivieren der Abrechnung wird der Zugang für Abonnenten ausgesetzt. Zahlungsvereinbarungen bleiben bestehen."
++
++#: ../billing.ts:73
++msgid "Apply to this installation"
++msgstr "Für diese Installation übernehmen"
++
++#: ../billing.ts:75
++msgid "Billing overview"
++msgstr "Abrechnungsübersicht"
++
++#: ../billing.ts:75 ../billing.ts:84
 +msgid "Enabled"
 +msgstr "Aktiviert"
 +
-+#: ../billing.ts:60
++#: ../billing.ts:75 ../billing.ts:84 ../../console/billing.ts:24
 +msgid "Disabled"
 +msgstr "Deaktiviert"
 +
-+#: ../billing.ts:60
++#: ../billing.ts:76
++msgid "Approve the installation policy first. Billing remains off until you enable it in settings."
++msgstr "Gib zuerst die Installationsrichtlinie frei. Die Abrechnung bleibt deaktiviert, bis du sie in den Einstellungen einschaltest."
++
++#: ../billing.ts:78
++msgid "Overview"
++msgstr "Übersicht"
++
++#: ../billing.ts:78
++msgid "Activity"
++msgstr "Aktivität"
++
++#: ../billing.ts:83
++msgid "Installation policy"
++msgstr "Installationsrichtlinie"
++
++#: ../billing.ts:84
 +msgid "Policy revision"
 +msgstr "Richtlinienversion"
 +
-+#: ../billing.ts:61
++#: ../billing.ts:85
++msgid "Start with account and invoice management. No payment provider or paid subscription is activated by this step."
++msgstr "Richte zuerst die Konten- und Rechnungsverwaltung ein. Dabei wird weder ein Zahlungsanbieter aktiviert noch ein kostenpflichtiges Abo abgeschlossen."
++
++#: ../billing.ts:88
++msgid "Allow billing administration for this installation using fresh MFA."
++msgstr "Abrechnungsverwaltung für diese Installation mit aktueller MFA-Bestätigung freigeben."
++
++#: ../billing.ts:89
++msgid "Set up billing"
++msgstr "Abrechnung einrichten"
++
++#: ../billing.ts:90
 +msgid "Edit policy"
 +msgstr "Richtlinie bearbeiten"
 +
-+#: ../billing.ts:62
++#: ../billing.ts:91
 +msgid "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision."
 +msgstr "Gib die Installations-ID als Zeichenkette ein. Erlaube describe, um verfügbare Aktionen zu laden. Core begrenzt jede Freigabe auf das gewählte Konto, den Geltungsbereich und die Angebotsversion."
 +
-+#: ../billing.ts:64
++#: ../billing.ts:93
 +msgid "Policy JSON"
 +msgstr "Richtlinie als JSON"
 +
-+#: ../billing.ts:65
++#: ../billing.ts:94
 +msgid "Apply this policy to the installation. Fresh MFA is required."
 +msgstr "Diese Richtlinie auf die Installation anwenden. Eine aktuelle MFA-Anmeldung ist erforderlich."
 +
-+#: ../billing.ts:66
++#: ../billing.ts:95
 +msgid "Save policy"
 +msgstr "Richtlinie speichern"
 +
-+#: ../billing.ts:71
++#: ../billing.ts:100
 +msgid "Enable billing and allow describe to load operations."
 +msgstr "Aktiviere die Abrechnung und erlaube describe, um Aktionen zu laden."
 +
-+#: ../billing.ts:81
++#: ../billing.ts:110
 +msgid "Billing operations"
 +msgstr "Abrechnungsaktionen"
 +
-+#: ../billing.ts:82
++#: ../billing.ts:111
 +msgid "Available providers"
 +msgstr "Verfügbare Anbieter"
 +
-+#: ../billing.ts:84
++#: ../billing.ts:113
 +msgid "Operation"
 +msgstr "Aktion"
 +
-+#: ../billing.ts:86
++#: ../billing.ts:115
 +msgid "Load schema"
 +msgstr "Schema laden"
 +
-+#: ../billing.ts:87
++#: ../billing.ts:116
 +msgid "Request schema"
 +msgstr "Anfrageschema"
 +
-+#: ../billing.ts:88
++#: ../billing.ts:117
 +msgid "Use integer minor units and string IDs. Never enter access keys or session data."
 +msgstr "Verwende ganze Beträge in der kleinsten Währungseinheit und IDs als Zeichenketten. Gib keine Zugangsschlüssel oder Sitzungsdaten ein."
 +
-+#: ../billing.ts:90
++#: ../billing.ts:119
 +msgid "Request JSON"
 +msgstr "Anfrage als JSON"
 +
-+#: ../billing.ts:91
++#: ../billing.ts:120
 +msgid "Confirm this operation"
 +msgstr "Aktion bestätigen"
 +
-+#: ../billing.ts:92
++#: ../billing.ts:121
 +msgid "Keep the operation ID and request unchanged when retrying an unconfirmed write."
 +msgstr "Behalte die Vorgangs-ID und alle Anfragedaten bei, wenn du einen unbestätigten Schreibvorgang wiederholst."
 +
-+#: ../billing.ts:93
++#: ../billing.ts:122
 +msgid "Run operation"
 +msgstr "Aktion ausführen"
 +
-+#: ../billing.ts:93
++#: ../billing.ts:122
 +msgid "Read data"
 +msgstr "Daten lesen"
 +
-+#: ../billing.ts:105
++#: ../billing.ts:134
 +msgid "The revision has changed. Check the latest policy and billing data before retrying."
 +msgstr "Die Version hat sich geändert. Prüfe vor dem nächsten Versuch die aktuelle Richtlinie und die Abrechnungsdaten."
 +
-+#: ../billing.ts:106
++#: ../billing.ts:135
 +msgid "Billing did not confirm the request. Check the audit history before retrying a write."
 +msgstr "Die Abrechnung hat die Anfrage nicht bestätigt. Prüfe vor dem erneuten Schreiben das Auditprotokoll."
 +
-+#: ../billing.ts:124
++#: ../billing.ts:166
 +msgid "Enter a JSON object without credentials or unsafe numbers."
 +msgstr "Gib ein JSON-Objekt ohne Zugangsdaten ein. Verwende nur sicher darstellbare ganze Zahlen."
 +
-+#: ../billing.ts:148
++#: ../billing.ts:190
 +msgid "The billing service is unavailable. The installation policy can still be edited."
 +msgstr "Der Abrechnungsdienst ist nicht erreichbar. Du kannst die Installationsrichtlinie weiterhin bearbeiten."
 +
-+#: ../billing.ts:162
++#: ../billing.ts:204
 +msgid "Result"
 +msgstr "Ergebnis"
++
++#: ../billing.ts:211
++msgid "Billing settings saved."
++msgstr "Abrechnungseinstellungen gespeichert."
++
++#: ../../console/billing.ts:22
++msgid "Active"
++msgstr "Aktiv"
++
++#: ../../console/billing.ts:22
++msgid "Trial"
++msgstr "Testphase"
++
++#: ../../console/billing.ts:22
++msgid "Pending payment"
++msgstr "Zahlung ausstehend"
++
++#: ../../console/billing.ts:23
++msgid "Expired"
++msgstr "Abgelaufen"
++
++#: ../../console/billing.ts:23
++msgid "Cancelled"
++msgstr "Gekündigt"
++
++#: ../../console/billing.ts:23
++msgid "Suspended"
++msgstr "Gesperrt"
++
++#: ../../console/billing.ts:24
++msgid "Past due"
++msgstr "Überfällig"
++
++#: ../../console/billing.ts:29
++msgid "Ends on"
++msgstr "Endet am"
++
++#: ../../console/billing.ts:29
++msgid "Trial ends"
++msgstr "Testphase endet"
++
++#: ../../console/billing.ts:29
++msgid "Period ends"
++msgstr "Zeitraum endet"
++
++#: ../../console/billing.ts:31
++msgid "Monthly"
++msgstr "Monatlich"
++
++#: ../../console/billing.ts:31
++msgid "Yearly"
++msgstr "Jährlich"
++
++#: ../../console/billing.ts:31
++msgid "One-time"
++msgstr "Einmalig"
++
++#: ../../console/billing.ts:34
++msgid "Billing cycle"
++msgstr "Abrechnungszyklus"
++
++#: ../../console/billing.ts:37
++msgid "Open test checkout"
++msgstr "Test-Checkout öffnen"
++
++#: ../../console/billing.ts:37
++msgid "Manage payment details"
++msgstr "Zahlungsdaten verwalten"
++
++#: ../../console/billing.ts:57
++msgid "Continue securely"
++msgstr "Sicher fortfahren"
++
++#: ../../console/billing.ts:57
++msgid "This private link is for your session only."
++msgstr "Dieser private Link gilt nur für deine Sitzung."
++
++#: ../../console/billing.ts:64
++msgid "No plan assigned"
++msgstr "Kein Tarif zugewiesen"
++
++#: ../../console/billing.ts:64
++msgid "Your subscription will appear here once a plan is assigned to this organization."
++msgstr "Sobald dieser Organisation ein Tarif zugewiesen ist, erscheint dein Abo hier."
++
++#: ../../console/billing.ts:65
++msgid "Billing history"
++msgstr "Abrechnungsverlauf"
++
++#: ../../console/billing.ts:66
++msgid "Plan"
++msgstr "Tarif"
++
++#: ../../console/billing.ts:66
++msgid "Period"
++msgstr "Zeitraum"
++
++#: ../../console/billing.ts:66
++msgid "Amount"
++msgstr "Betrag"
++
++#: ../../console/billing.ts:66
++msgid "Payment"
++msgstr "Zahlung"
++
++#: ../../console/billing.ts:67
++msgid "Paid"
++msgstr "Bezahlt"
++
++#: ../../console/billing.ts:67
++msgid "Due"
++msgstr "Fällig am"
++
++#: ../../console/billing.ts:68
++msgid "No billing records yet."
++msgstr "Noch keine Abrechnungen vorhanden."
++
++#: ../../console/billing.ts:70
++msgid "Billing is temporarily unavailable. Check your subscription before retrying."
++msgstr "Die Abrechnung ist momentan nicht verfügbar. Prüfe dein Abo vor einem erneuten Versuch."
++
++#: ../../console/billing.ts:71
++msgid "Refresh billing"
++msgstr "Abrechnung aktualisieren"
++
++#: ../../console/account-view.ts:190
++msgid "Subscriptions and billing history"
++msgstr "Abonnements und Abrechnungsverlauf"
++
++#: ../../console/server.ts:376
++msgid "Customer portal"
++msgstr "Kundenportal"
++
++#: ../../console/server.ts:376
++msgid "Manage your organization, open your applications and review your subscriptions."
++msgstr "Verwalte deine Organisation, öffne deine Anwendungen und behalte deine Abonnements im Blick."
++
++#: ../../console/server.ts:378
++msgid "New here? Use the invitation sent to your email address to set up your account."
++msgstr "Neu hier? Richte dein Konto über den Einladungslink in deiner E-Mail ein."
 diff --git a/apps/operator/locale/de.ts b/apps/operator/locale/de.ts
 new file mode 100644
-index 00000000..ce9f1dd5
+index 00000000..825f7528
 --- /dev/null
 +++ b/apps/operator/locale/de.ts
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,154 @@
 +// Generated from de.po by compile.py.
 +export const de = {
 +  "Back to plugins": "Zu den Plugins",
@@ -897,6 +1575,16 @@ index 00000000..ce9f1dd5
 +  "Save settings": "Einstellungen speichern",
 +  "Enable Checkout": "Checkout aktivieren",
 +  "Enable customer portal": "Kundenportal aktivieren",
++  "Setup required": "Einrichtung erforderlich",
++  "Test payments are off. No Stripe account is connected.": "Testzahlungen sind deaktiviert. Es ist kein Stripe-Konto verbunden.",
++  "Prepare a sandbox profile": "Sandbox-Profil vorbereiten",
++  "Mount a test API key and a webhook signing secret on the payment service. Never paste secrets into the portal.": "Hinterlege einen Test-API-Schlüssel und das Signaturgeheimnis für Webhooks beim Zahlungsdienst. Gib im Portal keine geheimen Schlüssel ein.",
++  "Choose your connection": "Verbindung auswählen",
++  "Use a direct account for Managed Payments. For Connect, register this callback URL in Stripe.": "Verwende für Managed Payments ein direktes Konto. Für Connect hinterlegst du diese Rückrufadresse bei Stripe.",
++  "Verify the connection": "Verbindung prüfen",
++  "After the profile is installed, reload this page to connect Stripe and enable the checkout or customer portal.": "Lade diese Seite nach der Einrichtung des Profils neu. Dann kannst du Stripe verbinden und den Checkout oder das Kundenportal aktivieren.",
++  "Check connection": "Verbindung prüfen",
++  "Billing": "Abrechnung",
 +  "Approve read and write access at Stripe within ten minutes.": "Bestätige den Lese- und Schreibzugriff bei Stripe innerhalb von zehn Minuten.",
 +  "Continue to Stripe": "Weiter zu Stripe",
 +  "The Stripe plugin is unavailable.": "Das Stripe-Plugin ist nicht erreichbar.",
@@ -938,14 +1626,29 @@ index 00000000..ce9f1dd5
 +  "Check the Stripe account, alias, URLs, offers and customer mappings.": "Prüfe Stripe-Konto, Alias, URLs, Angebote und Kundenzuordnungen.",
 +  "Configuration changed or conflicts with an existing binding. Reload before editing.": "Die Konfiguration wurde geändert oder widerspricht einer vorhandenen Zuordnung. Lade die Seite vor dem Bearbeiten neu.",
 +  "Stripe did not confirm the configuration. Check the current revision before retrying.": "Stripe hat die Konfiguration nicht bestätigt. Prüfe vor einem erneuten Versuch die aktuelle Version.",
-+  "Billing": "Abrechnung",
 +  "Review billing": "Abrechnung prüfen",
 +  "Sign in again with MFA before changing the billing policy.": "Melde dich erneut mit MFA an, bevor du die Abrechnungsrichtlinie änderst.",
 +  "Sign in again": "Erneut anmelden",
-+  "Installation policy": "Installationsrichtlinie",
++  "Billing accounts": "Abrechnungskonten",
++  "Plans": "Tarife",
++  "Subscriptions": "Abonnements",
++  "Billing records": "Abrechnungen",
++  "Payment term in days": "Zahlungsziel in Tagen",
++  "Grace period in days": "Kulanzfrist in Tagen",
++  "Enable billing": "Abrechnung aktivieren",
++  "Disabling billing suspends subscriber access. It does not cancel payment agreements.": "Beim Deaktivieren der Abrechnung wird der Zugang für Abonnenten ausgesetzt. Zahlungsvereinbarungen bleiben bestehen.",
++  "Apply to this installation": "Für diese Installation übernehmen",
++  "Billing overview": "Abrechnungsübersicht",
 +  "Enabled": "Aktiviert",
 +  "Disabled": "Deaktiviert",
++  "Approve the installation policy first. Billing remains off until you enable it in settings.": "Gib zuerst die Installationsrichtlinie frei. Die Abrechnung bleibt deaktiviert, bis du sie in den Einstellungen einschaltest.",
++  "Overview": "Übersicht",
++  "Activity": "Aktivität",
++  "Installation policy": "Installationsrichtlinie",
 +  "Policy revision": "Richtlinienversion",
++  "Start with account and invoice management. No payment provider or paid subscription is activated by this step.": "Richte zuerst die Konten- und Rechnungsverwaltung ein. Dabei wird weder ein Zahlungsanbieter aktiviert noch ein kostenpflichtiges Abo abgeschlossen.",
++  "Allow billing administration for this installation using fresh MFA.": "Abrechnungsverwaltung für diese Installation mit aktueller MFA-Bestätigung freigeben.",
++  "Set up billing": "Abrechnung einrichten",
 +  "Edit policy": "Richtlinie bearbeiten",
 +  "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision.": "Gib die Installations-ID als Zeichenkette ein. Erlaube describe, um verfügbare Aktionen zu laden. Core begrenzt jede Freigabe auf das gewählte Konto, den Geltungsbereich und die Angebotsversion.",
 +  "Policy JSON": "Richtlinie als JSON",
@@ -967,14 +1670,49 @@ index 00000000..ce9f1dd5
 +  "Billing did not confirm the request. Check the audit history before retrying a write.": "Die Abrechnung hat die Anfrage nicht bestätigt. Prüfe vor dem erneuten Schreiben das Auditprotokoll.",
 +  "Enter a JSON object without credentials or unsafe numbers.": "Gib ein JSON-Objekt ohne Zugangsdaten ein. Verwende nur sicher darstellbare ganze Zahlen.",
 +  "The billing service is unavailable. The installation policy can still be edited.": "Der Abrechnungsdienst ist nicht erreichbar. Du kannst die Installationsrichtlinie weiterhin bearbeiten.",
-+  "Result": "Ergebnis"
++  "Result": "Ergebnis",
++  "Billing settings saved.": "Abrechnungseinstellungen gespeichert.",
++  "Active": "Aktiv",
++  "Trial": "Testphase",
++  "Pending payment": "Zahlung ausstehend",
++  "Expired": "Abgelaufen",
++  "Cancelled": "Gekündigt",
++  "Suspended": "Gesperrt",
++  "Past due": "Überfällig",
++  "Ends on": "Endet am",
++  "Trial ends": "Testphase endet",
++  "Period ends": "Zeitraum endet",
++  "Monthly": "Monatlich",
++  "Yearly": "Jährlich",
++  "One-time": "Einmalig",
++  "Billing cycle": "Abrechnungszyklus",
++  "Open test checkout": "Test-Checkout öffnen",
++  "Manage payment details": "Zahlungsdaten verwalten",
++  "Continue securely": "Sicher fortfahren",
++  "This private link is for your session only.": "Dieser private Link gilt nur für deine Sitzung.",
++  "No plan assigned": "Kein Tarif zugewiesen",
++  "Your subscription will appear here once a plan is assigned to this organization.": "Sobald dieser Organisation ein Tarif zugewiesen ist, erscheint dein Abo hier.",
++  "Billing history": "Abrechnungsverlauf",
++  "Plan": "Tarif",
++  "Period": "Zeitraum",
++  "Amount": "Betrag",
++  "Payment": "Zahlung",
++  "Paid": "Bezahlt",
++  "Due": "Fällig am",
++  "No billing records yet.": "Noch keine Abrechnungen vorhanden.",
++  "Billing is temporarily unavailable. Check your subscription before retrying.": "Die Abrechnung ist momentan nicht verfügbar. Prüfe dein Abo vor einem erneuten Versuch.",
++  "Refresh billing": "Abrechnung aktualisieren",
++  "Subscriptions and billing history": "Abonnements und Abrechnungsverlauf",
++  "Customer portal": "Kundenportal",
++  "Manage your organization, open your applications and review your subscriptions.": "Verwalte deine Organisation, öffne deine Anwendungen und behalte deine Abonnements im Blick.",
++  "New here? Use the invitation sent to your email address to set up your account.": "Neu hier? Richte dein Konto über den Einladungslink in deiner E-Mail ein."
 +} as const;
 diff --git a/apps/operator/locale/stripe.pot b/apps/operator/locale/stripe.pot
 new file mode 100644
-index 00000000..fe2f95f7
+index 00000000..8dfa4380
 --- /dev/null
 +++ b/apps/operator/locale/stripe.pot
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,610 @@
 +msgid ""
 +msgstr ""
 +"Content-Type: text/plain; charset=UTF-8\n"
@@ -1007,7 +1745,7 @@ index 00000000..fe2f95f7
 +msgid "Revoke access"
 +msgstr ""
 +
-+#: ../stripe.ts:35 ../stripe.ts:127
++#: ../stripe.ts:35 ../stripe.ts:138
 +msgid "Connect Stripe"
 +msgstr ""
 +
@@ -1019,7 +1757,8 @@ index 00000000..fe2f95f7
 +msgid "Stripe could not confirm the change. Check the connection status and try again."
 +msgstr ""
 +
-+#: ../stripe.ts:37 ../stripe.ts:136 ../stripe-products.ts:102 ../server.ts:73
++#: ../stripe.ts:37 ../stripe.ts:93 ../stripe.ts:147 ../stripe-products.ts:102
++#: ../billing.ts:77 ../server.ts:73
 +msgid "Stripe sandbox"
 +msgstr ""
 +
@@ -1047,7 +1786,7 @@ index 00000000..fe2f95f7
 +msgid "Stripe settings saved."
 +msgstr ""
 +
-+#: ../stripe.ts:47
++#: ../stripe.ts:47 ../billing.ts:74
 +msgid "Save settings"
 +msgstr ""
 +
@@ -1059,15 +1798,57 @@ index 00000000..fe2f95f7
 +msgid "Enable customer portal"
 +msgstr ""
 +
-+#: ../stripe.ts:127
++#: ../stripe.ts:94
++msgid "Setup required"
++msgstr ""
++
++#: ../stripe.ts:95
++msgid "Test payments are off. No Stripe account is connected."
++msgstr ""
++
++#: ../stripe.ts:96
++msgid "Prepare a sandbox profile"
++msgstr ""
++
++#: ../stripe.ts:96
++msgid "Mount a test API key and a webhook signing secret on the payment service. Never paste secrets into the portal."
++msgstr ""
++
++#: ../stripe.ts:97
++msgid "Choose your connection"
++msgstr ""
++
++#: ../stripe.ts:97
++msgid "Use a direct account for Managed Payments. For Connect, register this callback URL in Stripe."
++msgstr ""
++
++#: ../stripe.ts:99
++msgid "Verify the connection"
++msgstr ""
++
++#: ../stripe.ts:99
++msgid "After the profile is installed, reload this page to connect Stripe and enable the checkout or customer portal."
++msgstr ""
++
++#: ../stripe.ts:100
++msgid "Check connection"
++msgstr ""
++
++#: ../stripe.ts:101 ../billing.ts:15 ../server.ts:72
++#: ../../console/billing.ts:43 ../../console/account-view.ts:142
++#: ../../console/account-view.ts:190 ../../console/view.ts:152
++msgid "Billing"
++msgstr ""
++
++#: ../stripe.ts:138
 +msgid "Approve read and write access at Stripe within ten minutes."
 +msgstr ""
 +
-+#: ../stripe.ts:128
++#: ../stripe.ts:139 ../../console/billing.ts:58
 +msgid "Continue to Stripe"
 +msgstr ""
 +
-+#: ../stripe.ts:136
++#: ../stripe.ts:147
 +msgid "The Stripe plugin is unavailable."
 +msgstr ""
 +
@@ -1223,10 +2004,6 @@ index 00000000..fe2f95f7
 +msgid "Stripe did not confirm the configuration. Check the current revision before retrying."
 +msgstr ""
 +
-+#: ../billing.ts:15 ../server.ts:72
-+msgid "Billing"
-+msgstr ""
-+
 +#: ../billing.ts:43
 +msgid "Review billing"
 +msgstr ""
@@ -1239,111 +2016,315 @@ index 00000000..fe2f95f7
 +msgid "Sign in again"
 +msgstr ""
 +
-+#: ../billing.ts:59
-+msgid "Installation policy"
++#: ../billing.ts:63
++msgid "Billing accounts"
 +msgstr ""
 +
-+#: ../billing.ts:60
-+msgid "Enabled"
-+msgstr ""
-+
-+#: ../billing.ts:60
-+msgid "Disabled"
-+msgstr ""
-+
-+#: ../billing.ts:60
-+msgid "Policy revision"
-+msgstr ""
-+
-+#: ../billing.ts:61
-+msgid "Edit policy"
-+msgstr ""
-+
-+#: ../billing.ts:62
-+msgid "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision."
++#: ../billing.ts:63
++msgid "Plans"
 +msgstr ""
 +
 +#: ../billing.ts:64
-+msgid "Policy JSON"
++msgid "Subscriptions"
 +msgstr ""
 +
-+#: ../billing.ts:65
-+msgid "Apply this policy to the installation. Fresh MFA is required."
++#: ../billing.ts:64 ../billing.ts:78
++msgid "Billing records"
 +msgstr ""
 +
-+#: ../billing.ts:66
-+msgid "Save policy"
++#: ../billing.ts:69
++msgid "Payment term in days"
++msgstr ""
++
++#: ../billing.ts:70
++msgid "Grace period in days"
 +msgstr ""
 +
 +#: ../billing.ts:71
-+msgid "Enable billing and allow describe to load operations."
++msgid "Enable billing"
 +msgstr ""
 +
-+#: ../billing.ts:81
-+msgid "Billing operations"
++#: ../billing.ts:72
++msgid "Disabling billing suspends subscriber access. It does not cancel payment agreements."
 +msgstr ""
 +
-+#: ../billing.ts:82
-+msgid "Available providers"
++#: ../billing.ts:73
++msgid "Apply to this installation"
++msgstr ""
++
++#: ../billing.ts:75
++msgid "Billing overview"
++msgstr ""
++
++#: ../billing.ts:75 ../billing.ts:84
++msgid "Enabled"
++msgstr ""
++
++#: ../billing.ts:75 ../billing.ts:84 ../../console/billing.ts:24
++msgid "Disabled"
++msgstr ""
++
++#: ../billing.ts:76
++msgid "Approve the installation policy first. Billing remains off until you enable it in settings."
++msgstr ""
++
++#: ../billing.ts:78
++msgid "Overview"
++msgstr ""
++
++#: ../billing.ts:78
++msgid "Activity"
++msgstr ""
++
++#: ../billing.ts:83
++msgid "Installation policy"
 +msgstr ""
 +
 +#: ../billing.ts:84
-+msgid "Operation"
++msgid "Policy revision"
 +msgstr ""
 +
-+#: ../billing.ts:86
-+msgid "Load schema"
-+msgstr ""
-+
-+#: ../billing.ts:87
-+msgid "Request schema"
++#: ../billing.ts:85
++msgid "Start with account and invoice management. No payment provider or paid subscription is activated by this step."
 +msgstr ""
 +
 +#: ../billing.ts:88
-+msgid "Use integer minor units and string IDs. Never enter access keys or session data."
++msgid "Allow billing administration for this installation using fresh MFA."
++msgstr ""
++
++#: ../billing.ts:89
++msgid "Set up billing"
 +msgstr ""
 +
 +#: ../billing.ts:90
-+msgid "Request JSON"
++msgid "Edit policy"
 +msgstr ""
 +
 +#: ../billing.ts:91
++msgid "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision."
++msgstr ""
++
++#: ../billing.ts:93
++msgid "Policy JSON"
++msgstr ""
++
++#: ../billing.ts:94
++msgid "Apply this policy to the installation. Fresh MFA is required."
++msgstr ""
++
++#: ../billing.ts:95
++msgid "Save policy"
++msgstr ""
++
++#: ../billing.ts:100
++msgid "Enable billing and allow describe to load operations."
++msgstr ""
++
++#: ../billing.ts:110
++msgid "Billing operations"
++msgstr ""
++
++#: ../billing.ts:111
++msgid "Available providers"
++msgstr ""
++
++#: ../billing.ts:113
++msgid "Operation"
++msgstr ""
++
++#: ../billing.ts:115
++msgid "Load schema"
++msgstr ""
++
++#: ../billing.ts:116
++msgid "Request schema"
++msgstr ""
++
++#: ../billing.ts:117
++msgid "Use integer minor units and string IDs. Never enter access keys or session data."
++msgstr ""
++
++#: ../billing.ts:119
++msgid "Request JSON"
++msgstr ""
++
++#: ../billing.ts:120
 +msgid "Confirm this operation"
 +msgstr ""
 +
-+#: ../billing.ts:92
++#: ../billing.ts:121
 +msgid "Keep the operation ID and request unchanged when retrying an unconfirmed write."
 +msgstr ""
 +
-+#: ../billing.ts:93
++#: ../billing.ts:122
 +msgid "Run operation"
 +msgstr ""
 +
-+#: ../billing.ts:93
++#: ../billing.ts:122
 +msgid "Read data"
 +msgstr ""
 +
-+#: ../billing.ts:105
++#: ../billing.ts:134
 +msgid "The revision has changed. Check the latest policy and billing data before retrying."
 +msgstr ""
 +
-+#: ../billing.ts:106
++#: ../billing.ts:135
 +msgid "Billing did not confirm the request. Check the audit history before retrying a write."
 +msgstr ""
 +
-+#: ../billing.ts:124
++#: ../billing.ts:166
 +msgid "Enter a JSON object without credentials or unsafe numbers."
 +msgstr ""
 +
-+#: ../billing.ts:148
++#: ../billing.ts:190
 +msgid "The billing service is unavailable. The installation policy can still be edited."
 +msgstr ""
 +
-+#: ../billing.ts:162
++#: ../billing.ts:204
 +msgid "Result"
 +msgstr ""
++
++#: ../billing.ts:211
++msgid "Billing settings saved."
++msgstr ""
++
++#: ../../console/billing.ts:22
++msgid "Active"
++msgstr ""
++
++#: ../../console/billing.ts:22
++msgid "Trial"
++msgstr ""
++
++#: ../../console/billing.ts:22
++msgid "Pending payment"
++msgstr ""
++
++#: ../../console/billing.ts:23
++msgid "Expired"
++msgstr ""
++
++#: ../../console/billing.ts:23
++msgid "Cancelled"
++msgstr ""
++
++#: ../../console/billing.ts:23
++msgid "Suspended"
++msgstr ""
++
++#: ../../console/billing.ts:24
++msgid "Past due"
++msgstr ""
++
++#: ../../console/billing.ts:29
++msgid "Ends on"
++msgstr ""
++
++#: ../../console/billing.ts:29
++msgid "Trial ends"
++msgstr ""
++
++#: ../../console/billing.ts:29
++msgid "Period ends"
++msgstr ""
++
++#: ../../console/billing.ts:31
++msgid "Monthly"
++msgstr ""
++
++#: ../../console/billing.ts:31
++msgid "Yearly"
++msgstr ""
++
++#: ../../console/billing.ts:31
++msgid "One-time"
++msgstr ""
++
++#: ../../console/billing.ts:34
++msgid "Billing cycle"
++msgstr ""
++
++#: ../../console/billing.ts:37
++msgid "Open test checkout"
++msgstr ""
++
++#: ../../console/billing.ts:37
++msgid "Manage payment details"
++msgstr ""
++
++#: ../../console/billing.ts:57
++msgid "Continue securely"
++msgstr ""
++
++#: ../../console/billing.ts:57
++msgid "This private link is for your session only."
++msgstr ""
++
++#: ../../console/billing.ts:64
++msgid "No plan assigned"
++msgstr ""
++
++#: ../../console/billing.ts:64
++msgid "Your subscription will appear here once a plan is assigned to this organization."
++msgstr ""
++
++#: ../../console/billing.ts:65
++msgid "Billing history"
++msgstr ""
++
++#: ../../console/billing.ts:66
++msgid "Plan"
++msgstr ""
++
++#: ../../console/billing.ts:66
++msgid "Period"
++msgstr ""
++
++#: ../../console/billing.ts:66
++msgid "Amount"
++msgstr ""
++
++#: ../../console/billing.ts:66
++msgid "Payment"
++msgstr ""
++
++#: ../../console/billing.ts:67
++msgid "Paid"
++msgstr ""
++
++#: ../../console/billing.ts:67
++msgid "Due"
++msgstr ""
++
++#: ../../console/billing.ts:68
++msgid "No billing records yet."
++msgstr ""
++
++#: ../../console/billing.ts:70
++msgid "Billing is temporarily unavailable. Check your subscription before retrying."
++msgstr ""
++
++#: ../../console/billing.ts:71
++msgid "Refresh billing"
++msgstr ""
++
++#: ../../console/account-view.ts:190
++msgid "Subscriptions and billing history"
++msgstr ""
++
++#: ../../console/server.ts:376
++msgid "Customer portal"
++msgstr ""
++
++#: ../../console/server.ts:376
++msgid "Manage your organization, open your applications and review your subscriptions."
++msgstr ""
++
++#: ../../console/server.ts:378
++msgid "New here? Use the invitation sent to your email address to set up your account."
++msgstr ""
 diff --git a/apps/operator/server.ts b/apps/operator/server.ts
-index 1aea243f..129f77f5 100644
+index 1aea243f..24713b02 100644
 --- a/apps/operator/server.ts
 +++ b/apps/operator/server.ts
 @@ -1,3 +1,5 @@
@@ -1392,7 +2373,7 @@ index 1aea243f..129f77f5 100644
    }
  
 -  const handle = withShell({ branding: config.branding, operator: true, accounts: false, updates: !!updates }, async (request: Request): Promise<Response> => {
-+  const handle = withShell({ branding: config.branding, fallbackLocale: path => path === billingPath || path === "/plugins" || (config.stripePlugin && (path === stripePath || path === stripeCallback)) ? "en" : undefined, operator: true, accounts: false, updates: !!updates }, async (request: Request): Promise<Response> => {
++  const handle = withShell({ branding: config.branding, billing: !!config.billingInstallation && !!config.stripePlugin, fallbackLocale: path => path === billingPath || path === "/plugins" || (config.stripePlugin && (path === stripePath || path === stripeCallback)) ? "en" : undefined, operator: true, accounts: false, updates: !!updates }, async (request: Request): Promise<Response> => {
      try {
        const url = new URL(request.url);
        const path = url.pathname;
@@ -1726,10 +2707,10 @@ index 00000000..ef0c8c64
 +}
 diff --git a/apps/operator/stripe.test.ts b/apps/operator/stripe.test.ts
 new file mode 100644
-index 00000000..a406ab60
+index 00000000..f98ef557
 --- /dev/null
 +++ b/apps/operator/stripe.test.ts
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,345 @@
 +import { expect, test } from "bun:test";
 +import { randomBytes } from "node:crypto";
 +import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -1761,7 +2742,7 @@ index 00000000..a406ab60
 +  const session = (csrf = "session-1") => sealCookie(config, (basePath ? "__Secure-" : "__Host-") + "spitzli-operator-session",
 +    { csrf, accessToken: "staff" }, now() + 60, basePath || "/").split(";")[0]!;
 +  const calls: Request[] = [];
-+  const control = { configuration:false, unexpected:false, catalog: false, connect: true, productStatus: 200, namedStaff: true, connected: false, conflict: false, destination: "https://connect.stripe.com",
++  const control = { setupOnly:false, configuration:false, unexpected:false, catalog: false, connect: true, productStatus: 200, namedStaff: true, connected: false, conflict: false, destination: "https://connect.stripe.com",
 +    callback: origin + basePath + stripeCallback, cancel: false };
 +  const fetcher: Fetch = async (url, init) => {
 +    const req = new Request(url, init);
@@ -1769,6 +2750,7 @@ index 00000000..a406ab60
 +    if (url === coreOrigin + "/v1/operator/plugins") return Response.json({ items: [] });
 +    calls.push(req);
 +    const path = new URL(url).pathname;
++    if (path === "/billing/status" && control.setupOnly) return Response.json({configured:false,environment:"test",authorized:false});
 +    if (path === "/billing/status") return Response.json({
 +      ...(control.configuration ? {credential_sets:{default:{account:"acct_123",connected:true}}} : {}),
 +      environment: "test", account: "acct_123", authorized: control.connected, catalog_enabled: control.catalog, connect: control.connect, offers: [], customer_count: 7,
@@ -2060,12 +3042,26 @@ index 00000000..a406ab60
 +    expect(hidden).not.toContain('name="configuration"');
 +  } finally { f.cleanup(); }
 +});
++
++test("Stripe setup without credentials shows the correct callback and no payment actions", async()=>{
++  const f=fixture("/operator");
++  try{
++    f.control.setupOnly=true;
++    const en=await (await f.get(stripePath,f.session(),"en")).text();
++    expect(en).toContain("Test payments are off");
++    expect(en).toContain(origin+"/operator"+stripeCallback);
++    expect(en).not.toContain('name="action" value="connect"');
++    expect(en).not.toContain(f.token);
++    const de=await (await f.get(stripePath,f.session(),"de")).text();
++    expect(de).toContain("Einrichtung erforderlich");
++  }finally{f.cleanup()}
++});
 diff --git a/apps/operator/stripe.ts b/apps/operator/stripe.ts
 new file mode 100644
-index 00000000..de2fde10
+index 00000000..2a7605d2
 --- /dev/null
 +++ b/apps/operator/stripe.ts
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,149 @@
 +import { configurationPanel, replaceConfiguration } from "./stripe-configuration.js";
 +import { gettext } from "./stripe-gettext.js";
 +import { clearCookie, now, openCookie, sameSecret, sealCookie, type ConsoleConfig, type Fetch } from "../console/auth.js";
@@ -2157,6 +3153,17 @@ index 00000000..de2fde10
 +      const response = await call("status");
 +      if (!response.ok) throw new Error("Missing Stripe status");
 +      const data = await response.json() as Status, notice = local.searchParams.get("notice");
++      if ("configured" in data && data.configured===false && data.environment==="test") {
++        return page(gettext("Stripe sandbox"),`<section class="bill-plan"><div class="bill-line"><h2>Stripe</h2>
++          <span class="bill-state">${gettext("Setup required")}</span></div>
++          <p class="notice">${gettext("Test payments are off. No Stripe account is connected.")}</p>
++          <div class="bill-step"><b>1</b><div><strong>${gettext("Prepare a sandbox profile")}</strong><p>${gettext("Mount a test API key and a webhook signing secret on the payment service. Never paste secrets into the portal.")}</p></div></div>
++          <div class="bill-step"><b>2</b><div><strong>${gettext("Choose your connection")}</strong><p>${gettext("Use a direct account for Managed Payments. For Connect, register this callback URL in Stripe.")}</p>
++          <code>${e(config.origin+callback)}</code></div></div>
++          <div class="bill-step"><b>3</b><div><strong>${gettext("Verify the connection")}</strong><p>${gettext("After the profile is installed, reload this page to connect Stripe and enable the checkout or customer portal.")}</p></div></div>
++          <nav><a class="sz-button" data-variant="primary" href="${stripePath}">${gettext("Check connection")}</a>
++          <a href="/plugins/billing/manage">${gettext("Billing")}</a></nav></section>`,200,parent());
++      }
 +      const products = await catalog(call, data, stripePath, session.csrf, notice);
 +      const configuration = await configurationPanel(call, data.credential_sets, stripePath, session.csrf);
 +      return render(data, session.csrf, notice, products + configuration);
@@ -2205,23 +3212,33 @@ index 00000000..de2fde10
 +  }
 +}
 diff --git a/apps/operator/update-controller.ts b/apps/operator/update-controller.ts
-index f197e2f3..2b4e9e8c 100644
+index f197e2f3..000a698b 100644
 --- a/apps/operator/update-controller.ts
 +++ b/apps/operator/update-controller.ts
-@@ -14,13 +14,13 @@ function loopback(value: string) {
+@@ -1,6 +1,6 @@
+ import { timingSafeEqual } from 'node:crypto';
+-import { open } from 'node:fs/promises';
+-import { constants } from 'node:fs';
++import { tokenFile } from "../console/service-token.js";
++export { tokenFile };
+ import { installationUpdates, readUpdateSettings, UpdateConflict, type InstallationUpdates, type UpdateSnapshot } from './updates';
+ import type { Fetch } from '../console/auth';
+ 
+@@ -14,17 +14,6 @@ function loopback(value: string) {
    return url.origin;
  }
  
 -async function tokenFile(path: string) {
-+export async function tokenFile(path: string) {
-   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-   try {
-     const info = await handle.stat();
+-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+-  try {
+-    const info = await handle.stat();
 -    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 66) throw new Error('Invalid update controller token file');
-+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 66) throw new Error('Invalid operator service token file');
-     const token = (await handle.readFile('utf8')).trimEnd();
+-    const token = (await handle.readFile('utf8')).trimEnd();
 -    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid update controller token');
-+    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid operator service token');
-     return token;
-   } finally { await handle.close(); }
- }
+-    return token;
+-  } finally { await handle.close(); }
+-}
+-
+ function actor(token: string) {
+   const part = token.split('.')[1];
+   if (!part || part.length > 10_000) throw new Error('Missing verified staff identity');
