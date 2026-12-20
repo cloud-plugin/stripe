@@ -8,7 +8,7 @@ use crate::webhook::Event;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
-pub struct Inbox(Pool);
+pub struct Inbox(pub(crate) Pool);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Record {

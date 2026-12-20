@@ -1,4 +1,7 @@
+mod tls;
+
 use std::{
+    collections::BTreeMap,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -18,6 +21,7 @@ use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 use spitzli_stripe_provider::{
     Environment,
+    billing::{Credentials, Installation},
     inbox::{Inbox, Record},
     valid_account_id, webhook,
 };
@@ -27,8 +31,22 @@ use zeroize::Zeroizing;
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
+    tls: Option<tls::Config>,
     stripe_account: String,
     environment: Environment,
+    webhook_secret_file: PathBuf,
+    billing: Option<spitzli_stripe_provider::billing::Config>,
+    billing_service_token_file: Option<PathBuf>,
+    #[serde(default)]
+    credential_sets: BTreeMap<String, Profile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    account: String,
+    connected: bool,
+    api_key_file: PathBuf,
     webhook_secret_file: PathBuf,
 }
 
@@ -37,6 +55,7 @@ struct App {
     environment: Environment,
     stripe_account: String,
     secret: Zeroizing<Vec<u8>>,
+    billing: Option<Arc<Installation>>,
 }
 
 #[tokio::main]
@@ -59,30 +78,90 @@ async fn main() -> anyhow::Result<()> {
         valid_account_id(&config.stripe_account),
         "invalid Stripe account ID"
     );
-    let secret = read_secret(&config.webhook_secret_file)?;
+    let secret = read_secret(&config.webhook_secret_file, b"whsec_")?;
     let dsn = Zeroizing::new(
         std::env::var("SPITZLI_STRIPE_INBOX_DSN").context("missing SPITZLI_STRIPE_INBOX_DSN")?,
     );
     let inbox = Inbox::open(&dsn)?;
     drop(dsn);
     inbox.check().await?;
+    let (billing, active) = if let Some(b) = config.billing {
+        let token = read_secret(&b.operator_token_file, b"")?;
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "default".to_owned(),
+            Credentials::new(
+                config.stripe_account.clone(),
+                b.connected_mode(),
+                read_secret(&b.api_key_file, b"")?,
+                secret.clone(),
+            )?,
+        );
+        for (alias, p) in config.credential_sets {
+            ensure!(alias != "default", "reserved credential set name");
+            profiles.insert(
+                alias,
+                Credentials::new(
+                    p.account,
+                    p.connected,
+                    read_secret(&p.api_key_file, b"")?,
+                    read_secret(&p.webhook_secret_file, b"whsec_")?,
+                )?,
+            );
+        }
+        let (routes, current) = spitzli_stripe_provider::billing::router(
+            b,
+            config.stripe_account.clone(),
+            inbox.clone(),
+            profiles,
+            token,
+            config
+                .billing_service_token_file
+                .as_deref()
+                .map(|p| read_secret(p, b""))
+                .transpose()?,
+        )
+        .await?;
+        (routes, Some(current))
+    } else {
+        (Router::new(), None)
+    };
     let app = Arc::new(App {
         inbox,
         environment: config.environment,
         stripe_account: config.stripe_account,
         secret,
+        billing: active,
     });
     let router = Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/readyz", get(ready))
         .route("/webhooks/stripe", post(receive))
         .layer(DefaultBodyLimit::max(webhook::MAX_BODY))
-        .with_state(app);
+        .with_state(app)
+        .merge(billing);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let secure = match config.tls {
+        Some(config) => Some(tls::Listener::bind(config).await?),
+        None => None,
+    };
     tracing::info!(address = %listener.local_addr()?, "Stripe test webhook listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    if let Some(secure) = secure {
+        use axum::serve::Listener;
+        tracing::info!(tls_address = %secure.local_addr()?, "Stripe TLS listening");
+        tokio::try_join!(
+            axum::serve(listener, router.clone())
+                .with_graceful_shutdown(shutdown())
+                .into_future(),
+            axum::serve(secure, router)
+                .with_graceful_shutdown(shutdown())
+                .into_future(),
+        )?;
+    } else {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown())
+            .await?;
+    }
     Ok(())
 }
 
@@ -105,14 +184,22 @@ async fn receive(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return StatusCode::SERVICE_UNAVAILABLE;
     };
-    let event = match webhook::verify(
-        &app.secret,
-        header,
-        &body,
-        now.as_secs(),
-        app.environment,
-        &app.stripe_account,
-    ) {
+    let verified = match &app.billing {
+        Some(installation) => {
+            installation
+                .verify_webhook(header, &body, now.as_secs())
+                .await
+        }
+        None => webhook::verify(
+            &app.secret,
+            header,
+            &body,
+            now.as_secs(),
+            app.environment,
+            &app.stripe_account,
+        ),
+    };
+    let event = match verified {
         Ok(Some(event)) => event,
         Ok(None) => return StatusCode::NO_CONTENT,
         Err(_) => return StatusCode::BAD_REQUEST,
@@ -138,17 +225,16 @@ async fn receive(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
     }
 }
 
-fn read_secret(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    const MAX_SECRET: usize = 512;
+fn read_private_file(path: &Path, limit: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .context("cannot open Stripe signing secret file")?;
+    .context("cannot open provider secret file")?;
     let mut file = std::fs::File::from(fd);
     ensure!(file.metadata()?.is_file(), "secret must be a regular file");
-    let mut secret = Zeroizing::new(vec![0; MAX_SECRET + 1]);
+    let mut secret = Zeroizing::new(vec![0; limit + 1]);
     let mut length = 0;
     while length < secret.len() {
         let read = file.read(&mut secret[length..])?;
@@ -158,20 +244,25 @@ fn read_secret(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         length += read;
     }
     secret.truncate(length);
-    ensure!(secret.len() <= MAX_SECRET, "invalid Stripe signing secret");
+    ensure!(secret.len() <= limit, "invalid provider secret");
+    Ok(secret)
+}
+
+fn read_secret(path: &Path, prefix: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut secret = read_private_file(path, 512)?;
     let size = secret
         .iter()
         .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
         .map_or(0, |index| index + 1);
     secret.truncate(size);
     ensure!(
-        secret.strip_prefix(b"whsec_").is_some_and(|suffix| {
+        secret.strip_prefix(prefix).is_some_and(|suffix| {
             !suffix.is_empty()
                 && suffix
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         }),
-        "invalid Stripe signing secret"
+        "invalid provider secret"
     );
     Ok(secret)
 }

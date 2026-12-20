@@ -92,13 +92,13 @@ def database():
 
 
 @contextmanager
-def service(directory, dsn, account=ACCOUNT):
+def service(directory, dsn, account=ACCOUNT, billing=""):
     directory.joinpath("secret").write_bytes(SECRET + b"\n")
     directory.joinpath("secret").chmod(0o600)
     config = directory / "config.yml"
     config.write_text(
         f"listen: 127.0.0.1:0\nenvironment: test\nstripe_account: {account}\n"
-        f"webhook_secret_file: {directory / 'secret'}\n"
+        f"webhook_secret_file: {directory / 'secret'}\n{billing}"
     )
     log = directory / "server.log"
     with log.open("w") as stream:

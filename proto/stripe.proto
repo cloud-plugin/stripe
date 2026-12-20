@@ -1,0 +1,224 @@
+syntax = "proto3";
+
+package spitzli.stripe.v1;
+
+// Private operator listener. Send the operator Bearer token as authorization
+// metadata on each RPC. Connect authorization is an interactive browser flow.
+service Billing {
+  rpc GetConfiguration(Empty) returns (Configuration);
+  rpc ReplaceConfiguration(Configuration) returns (Configuration);
+  rpc ChangePlan(ChangePlanRequest) returns (ChangePlanReceipt);
+  rpc Cancel(CancellationRequest) returns (CancellationReceipt);
+  rpc Reconcile(ReconcileRequest) returns (PaymentStatus);
+  rpc GetStatus(Empty) returns (BillingStatus);
+  rpc UpdateSettings(Settings) returns (Empty);
+  rpc ListProducts(Empty) returns (ProductList);
+  rpc CreateProduct(CreateProductRequest) returns (Product);
+  rpc Checkout(CheckoutRequest) returns (Session);
+  rpc Portal(PortalRequest) returns (Session);
+}
+
+message Empty {}
+
+// A write replaces both flags. All fields are required for UpdateSettings.
+// Use the revision returned by GetStatus and refetch after a conflict.
+message Settings {
+  optional bool checkout_enabled = 1;
+  optional bool portal_enabled = 2;
+  int32 revision = 3;
+}
+
+message BillingStatus {
+  Settings settings = 1;
+  string environment = 2;
+  string account = 3;
+  bool connect = 4;
+  bool authorized = 5;
+  repeated Offer offers = 6;
+  uint64 customer_count = 7;
+  bool catalog_enabled = 8;
+  map<string, CredentialSet> credential_sets = 9;
+  bool billing_managed = 10;
+}
+
+message Offer {
+  string id = 1;
+  uint32 revision = 2;
+  string currency = 3;
+  uint64 unit_amount = 4;
+}
+
+enum SaleMode {
+  SALE_MODE_UNSPECIFIED = 0;
+  SALE_MODE_DIRECT = 1;
+  SALE_MODE_MANAGED_PAYMENTS = 2;
+}
+
+enum CheckoutUi {
+  CHECKOUT_UI_UNSPECIFIED = 0;
+  CHECKOUT_UI_HOSTED = 1;
+  CHECKOUT_UI_ELEMENTS = 2;
+}
+
+enum BuyerKind {
+  BUYER_KIND_UNSPECIFIED = 0;
+  BUYER_KIND_CONSUMER = 1;
+  BUYER_KIND_BUSINESS = 2;
+}
+
+message Product {
+  string id = 1;
+  string name = 2;
+  uint64 unit_amount = 3;
+  string currency = 4;
+  string tax_code = 5;
+  SaleMode sale_mode = 6;
+  CheckoutUi checkout_ui = 7;
+  string stripe_price = 8;
+  uint32 revision = 9;
+}
+
+message ProductList {
+  repeated Product products = 1;
+}
+
+// Amounts are in minor currency units. On retries reuse the same attempt key
+// and identical request fields for CreateProduct, Checkout and Portal.
+message CreateProductRequest {
+  string name = 1;
+  uint64 unit_amount = 2;
+  string tax_code = 3;
+  SaleMode sale_mode = 4;
+  CheckoutUi checkout_ui = 5;
+  string attempt_key = 6;
+}
+
+message CheckoutRequest {
+  string billing_account = 1;
+  string offer = 2;
+  uint32 revision = 3;
+  BuyerKind buyer_kind = 4;
+  string invoice_country = 5;
+  string attempt_key = 6;
+  optional uint64 expected_unit_amount = 7;
+  optional string expected_currency = 8;
+}
+
+message PortalRequest {
+  string billing_account = 1;
+  string attempt_key = 2;
+}
+
+// Do not log or persist the session URL or Elements client secret.
+message Session {
+  string id = 1;
+  optional string url = 2;
+  optional string client_secret = 3;
+  optional string ui_mode = 4;
+}
+
+// No file paths or secret material. Credentials is a deployment-owned alias.
+message Configuration {
+  int32 revision = 1;
+  string account = 2;
+  string credentials = 3;
+  ConnectConfig connect = 4;
+  map<string, string> customers = 5;
+  repeated ConfiguredOffer offers = 6;
+  CatalogPolicy catalog = 7;
+  string portal_return_url = 8;
+  optional string portal_configuration = 9;
+}
+
+message CredentialSet {
+  string account = 1;
+  bool connected = 2;
+}
+
+message ConnectConfig {
+  string client_id = 1;
+  string redirect_uri = 2;
+}
+
+message CatalogPolicy {
+  string success_url = 1;
+  string cancel_url = 2;
+  repeated string buyer_kinds = 3;
+  repeated string invoice_countries = 4;
+}
+
+message ConfiguredOffer {
+  string id = 1;
+  uint32 revision = 2;
+  string environment = 3;
+  string stripe_account = 4;
+  string stripe_price = 5;
+  string stripe_product = 6;
+  uint64 unit_amount = 7;
+  string tax_code = 8;
+  string currency = 9;
+  string sale_mode = 10;
+  string ui_mode = 11;
+  repeated string buyer_kinds = 12;
+  repeated string invoice_countries = 13;
+  string success_url = 14;
+  string cancel_url = 15;
+}
+
+message ReconcileRequest {
+  string billing_account = 1;
+  string attempt_key = 2;
+  string session_id = 3;
+}
+
+message PaymentStatus {
+  string billing_account = 1;
+  string attempt_key = 2;
+  string session_id = 3;
+  string offer = 4;
+  uint32 revision = 5;
+  string account = 6;
+  string customer = 7;
+  string subscription_id = 8;
+  string subscription_status = 9;
+  string status = 10;
+  string payment_status = 11;
+  bool paid = 12;
+  bool active = 13;
+  uint64 unit_amount = 14;
+  string currency = 15;
+  string invoice_country = 16;
+  bool cancel_at_period_end = 17;
+}
+
+message CancellationRequest {
+  string operation_id = 1;
+  string billing_account = 2;
+  string attempt_key = 3;
+  string session_id = 4;
+}
+message CancellationReceipt {
+  string session_id = 1;
+  string subscription_id = 2;
+  string billing_account = 3;
+  bool cancel_at_period_end = 4;
+}
+
+message ChangePlanRequest {
+  string operation_id = 1;
+  string billing_account = 2;
+  string attempt_key = 3;
+  string session_id = 4;
+  string offer = 5;
+  uint32 revision = 6;
+  string expected_currency = 7;
+  uint64 expected_unit_amount = 8;
+}
+message ChangePlanReceipt {
+  string billing_account = 1;
+  string session_id = 2;
+  string subscription_id = 3;
+  string offer = 4;
+  uint32 revision = 5;
+  bool scheduled = 6;
+}

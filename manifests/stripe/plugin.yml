@@ -1,0 +1,5 @@
+name: stripe
+kind: payment
+version: 0.1.0
+contracts:
+  payment: 1.0.0

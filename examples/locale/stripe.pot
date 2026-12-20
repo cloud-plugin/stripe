@@ -1,0 +1,35 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+#: ../elements.mjs:14
+msgid "Expected an Elements sandbox session"
+msgstr ""
+
+#: ../elements.mjs:17
+msgid "Contact"
+msgstr ""
+
+#: ../elements.mjs:18
+msgid "Billing address"
+msgstr ""
+
+#: ../elements.mjs:19
+msgid "Payment method"
+msgstr ""
+
+#: ../elements.mjs:36
+msgid "Subscribe for {amount} per month"
+msgstr ""
+
+#: ../elements.mjs:55
+msgid "Please review your payment details."
+msgstr ""
+
+#: ../elements.mjs:60
+msgid "Check the payment status before trying again."
+msgstr ""
+
+#: ../elements.mjs:72
+msgid "Stripe Checkout unavailable"
+msgstr ""

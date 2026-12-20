@@ -1,6 +1,9 @@
 # Stripe-Test und Betriebsübergabe
 
-Die erste Implementierung ist ein eigenständiger Adapter für Stripe-Testmodus.
+Das optionale Payment-Plugin arbeitet im Stripe-Testmodus.
+Die [Einrichtung](../README.md) beschreibt die Betreiberansicht, OAuth,
+direkte Schlüssel, Checkout und Kundenportal. Die folgenden Schritte
+beschreiben den separat nutzbaren Webhook-Eingang.
 Die Webhook-URL und PostgreSQL laufen lokal. Der Adapter prüft den unveränderten
 Request-Body und antwortet für ausgewählte Ereignisse erst nach dem Commit.
 Er speichert Umgebung, Konto, Event-ID, Typ, Ressourcen-ID und Empfangszeit.
@@ -19,9 +22,9 @@ pro Monat und die Stripe-Kategorie `txcd_10701100` für Website Hosting.
 Material für andere Angebote und steuerliche Freigaben leitet sich aus dem
 tatsächlichen Produkt ab. Die Sandbox-Testzahlung lief in Deutschland als
 B2C-Szenario mit Stripe Managed Payments. Die aus dem Checkout entstandene
-Testrechnung wurde von Link ausgestellt. Der spätere Request des Core muss
-eine feste unterstützte Stripe-API-Version nutzen und Preis, Währung,
-Intervall und Steuerkategorie gegen Stripe prüfen.
+Testrechnung wurde von Link ausgestellt. Der Zahlungsclient verwendet die API-Version 2026-11-18.endive und prüft
+Preis, Produkt, Währung, Intervall und Steuerkategorie vor dem Checkout.
+Die Verfügbarkeit dieser Version im Zielkonto ist vor Freigabe zu prüfen.
 [Stripe-Setup](https://docs.stripe.com/payments/managed-payments/set-up) ·
 [Stripe-Steuerkategorien](https://docs.stripe.com/tax/tax-codes)
 
@@ -55,9 +58,9 @@ stripe listen --all-snapshot --forward-to http://127.0.0.1:8790/webhooks/stripe 
 ## Produktionsvoraussetzungen
 
 - Core-Billing mit eigener IAM-Prüfung, mandantengebundenen Billing-Accounts,
-  Angebotsrevisionen und dauerhaften Checkout-Absichten umsetzen. Vor dem
-  ersten Stripe-Request das exakte Formular, das zugehörige Konto und den
-  Idempotency-Key speichern. Bei unklarem Ausgang nach dem bestätigten
+  Angebotsrevisionen umsetzen. Das Plugin speichert bereits vor dem
+  ersten Zahlungsaufruf Formular, Konto und Idempotency-Key. Die statische
+  Zuordnung in der Konfiguration ersetzt keine Berechtigungsprüfung im Core. Bei unklarem Ausgang nach dem bestätigten
   Stripe-Idempotenzfenster zuerst den Vorgang abgleichen.
   [Stripe-Idempotenz](https://docs.stripe.com/api/idempotent_requests)
 - Billing-Worker ergänzen. Er liest den aktuellen Zustand bei Stripe,
@@ -115,3 +118,135 @@ und Link-Rechnung dürfen keinen doppelten Umsatz erzeugen.
 > information on available structured invoice formats? Please also clarify
 > what tax registration information the seller must supply and how the
 > monthly self-billing documents are issued.
+
+## Laufende Konfiguration über die private API
+
+Bei aktivem Billing zusätzlich die Migrationen 0002 bis 0004 anwenden.
+Die Dienstrolle benötigt SELECT und INSERT auf
+`stripe_inbox.configuration`. Ein Dienstprozess verwaltet eine Installation
+mit eigener PostgreSQL-Datenbank. Nach dem ersten Start ist die neueste
+Datenbankrevision maßgeblich. Eine nachträgliche YAML-Änderung ersetzt die
+gespeicherte Konfiguration nicht.
+
+`GET /billing/describe` liefert die Eingabeformate. Die verfügbaren
+Schlüsselreferenzen stehen in `GET /billing/status` unter `credential_sets`.
+Zur Bearbeitung `GET /billing/configuration` laden und das ganze Dokument
+mit unveränderter Revision über `PUT /billing/configuration` zurückgeben.
+Beispiel für einen direkten Testaccount mit bereits gemountetem Profil
+`second`. Alle Adressen und IDs sind Testwerte.
+
+```json
+{
+  "revision": 2,
+  "account": "acct_SECOND",
+  "credentials": "second",
+  "connect": null,
+  "customers": {"10001": "cus_SECOND"},
+  "offers": [],
+  "catalog": {
+    "success_url": "https://console.example.org/account/success",
+    "cancel_url": "https://console.example.org/account",
+    "invoice_countries": ["DE"],
+    "buyer_kinds": ["consumer"]
+  },
+  "portal_return_url": "https://console.example.org/account",
+  "portal_configuration": null
+}
+```
+
+Für den Wechsel zurück zu Connect ein Profil mit `connected: true`, passendem
+Konto und dem folgenden Block im selben Dokument verwenden.
+
+```json
+{
+  "connect": {
+    "client_id": "ca_SANDBOX",
+    "redirect_uri": "https://operator.example.org/plugins/stripe/connect/oauth/callback"
+  }
+}
+```
+
+Eine verbundene OAuth-Anwendung vor einem Kontowechsel oder einer Änderung
+der Client-ID ausdrücklich trennen. Jede Revision verwirft angefangene
+Anmeldevorgänge. Anschließend den Status erneut laden. Checkout und Portal
+haben je Konto eigene Schalter und eine eigene Revision. Bei einem neuen
+Konto starten beide ausgeschaltet. Beim Wechsel die passende Zustellung
+in Stripe und die Kontobindungen separat prüfen. Der laufende Adapter
+bedient immer nur ein aktives Konto. Für dauerhaft parallel zu betreuende
+Konten jeweils eigene Installationen verwenden.
+
+Die Abfrage `POST /billing/reconcile` benötigt die beim Checkout gespeicherten
+Felder. Beispiel für eine bereits bestätigte Session-ID.
+
+```json
+{
+  "billing_account": "10001",
+  "attempt_key": "checkout_example_0001",
+  "session_id": "cs_test_EXAMPLE"
+}
+```
+
+Die Abfrage liest den gespeicherten Auftrag, die Stripe-Session, das Abo
+und die letzte Rechnung. Auch nach Entfernung eines Tarifs oder Abschaltung
+des Katalogs bleibt der Abgleich innerhalb des ursprünglichen, autorisierten
+Stripe-Kontos möglich. Bei `status=open` ist der Checkout noch offen.
+`subscription_status=canceled` bezeichnet ein beendetes Abo.
+Für die Freischaltung muss Billing die aktuelle Bestätigung auswerten.
+Ein früherer Zahlungserfolg alleine reicht nicht.
+
+## Betrieb mit dem Billing-Plugin
+
+Bei gemeinsamer Nutzung ist der Stripe-Dienst der Zahlungsanbieter für den
+Payment-Vertrag 1.0.0. Der Katalog ordnet Stripe-Produkte und Preise zu.
+Einen kaufbaren Cloud-Tarif mit Leistungen, Quoten und Providerbindung
+veröffentlicht ausschließlich das Billing-Plugin. Die Zuordnung alleine
+berechtigt zu keiner Nutzung.
+
+Im Stripe-Dienst am YAML-Root `billing_service_token_file` setzen und dieselbe
+private Datei als `providers.stripe.token_file` im Billing-Dienst einbinden.
+Ein eigener Token aus 32 zufälligen Bytes in 64 kleingeschriebenen
+Hexzeichen ist erforderlich. Das Betreiber-Panel verwendet weiterhin seinen
+separaten Operator-Token. Im Stripe-Status muss `billing_managed` wahr sein.
+Ohne Diensttoken bleibt die unabhängige Sandbox mit ihren bisherigen
+Operator-Funktionen verfügbar.
+
+Mit Diensttoken darf nur Billing eine Kündigung zum Periodenende beauftragen.
+Bei `POST /billing/cancel` wird der gespeicherte Checkout mit der aktuellen
+Stripe-Session, dem Kunden und dem Providerpreis abgeglichen. Der Dienst
+entnimmt die Abo-ID der verifizierten Antwort und sendet ausschließlich
+`cancel_at_period_end=true`. Der Operator darf den Vorgang nicht direkt
+auslösen. Die Rückmeldung bestätigt die Vormerkung. Erst ein nachfolgender
+Abgleich mit dem tatsächlichen Abozustand beendet den Zugriff.
+
+## Tarifwechsel am Periodenende
+
+Nur der Billing-Dienst darf `POST /billing/change_plan` ausführen.
+Die [Beispielanfrage](../README.md#change-a-direct-monthly-plan-at-renewal)
+enthält den ursprünglichen Auftrag und die neue Providerzuordnung mit
+bestätigter Währung und Betrag. Die Sandbox-Implementierung akzeptiert
+ein einzelnes, aktives und bezahltes monatliches Direktabo. Die
+Währung bleibt unverändert. Abos mit Managed Payments, bereits vorgemerkter
+Kündigung, fremden Zeitplänen, Mengenänderungen, Rabatt- oder komplexen
+Steuerregeln bleiben gesperrt.
+
+Der Dienst speichert den Auftrag vor dem ersten schreibenden Zugriff.
+Er übernimmt das bestehende Abo über
+[from_subscription](https://docs.stripe.com/api/subscription_schedules/create)
+und prüft Inhaber, Preis, Menge und laufende Phase. Der neue Preis gilt
+für die Folgephase. Für den Wechsel sind anteilige Abrechnungen deaktiviert.
+Nach dem ersten Monat des Folgetarifs endet der Zeitplan mit `release`.
+Das Abo bleibt bestehen. Eine erneute Checkout-Session wird nicht erzeugt.
+Die reguläre Folgerechnung ist weiterhin fällig.
+
+Bei unklarem Ausgang denselben Auftrag mit unveränderter Vorgangs-ID
+wiederholen. Nach Ablauf des Wiederholungsfensters oder bei einem
+unerwarteten Zeitplan den Providerstatus manuell prüfen. Ein unterbrochener
+Ablauf kann bereits einen Zeitplan bei Stripe hinterlassen. Weder fremde
+Phasen überschreiben noch das Abo erneut anlegen.
+
+Beim Abgleich bleibt die alte Revision bis zur beobachteten Folgeperiode
+maßgeblich. Stimmen die neue Preis-ID, Rechnungsposition, Abo-ID, der
+Zeitraum oder der bezahlte Betrag nicht überein, bleibt die neue
+Freischaltung aus. Die lokale Prüfung verwendet eine simulierte Stripe-API.
+Eine reale Sandbox-Prüfung mit [Subscription Schedules](https://docs.stripe.com/billing/subscriptions/subscription-schedules)
+und einer Test Clock steht noch aus.

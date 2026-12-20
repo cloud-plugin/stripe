@@ -1,10 +1,13 @@
+pub mod billing;
 pub mod checkout;
 pub mod inbox;
 pub mod webhook;
 
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Environment {
     Test,
@@ -30,3 +33,5 @@ fn stripe_id(value: &str, prefix: &str) -> bool {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         })
 }
+pub mod payments;
+pub mod transports;

@@ -1,0 +1,2227 @@
+diff --git a/apps/console/auth.ts b/apps/console/auth.ts
+index 943043e7..64493856 100644
+--- a/apps/console/auth.ts
++++ b/apps/console/auth.ts
+@@ -6,6 +6,7 @@ import { loadUiPlugins, type UiPluginRegistry } from "./plugin-registry.js";
+ 
+ export type ConsoleConfig = {
+   origin: string;
++  stripePlugin?: { origin: string; tokenFile: string };
+   basePath?: string; // Operator mount only.
+   coreOrigin: string;
+   issuer: string;
+@@ -115,6 +116,17 @@ export function loadConfig(file: string): ConsoleConfig {
+     accounts = { clientId: account.clientId, scopes: account.scopes,
+       registrationOrganization: account.registrationOrganization, registration: account.registration };
+   }
++  let stripePlugin: ConsoleConfig["stripePlugin"];
++  if (input.stripePlugin !== undefined) {
++    const stripe = input.stripePlugin as Record<string, unknown> | null;
++    if (!stripe || typeof stripe.origin !== "string" || typeof stripe.tokenFile !== "string" || !stripe.tokenFile.trim()
++      || Object.keys(stripe).some(k => k !== "origin" && k !== "tokenFile")) throw new Error("Invalid stripePlugin");
++    const local = new URL(stripe.origin);
++    if (local.origin !== stripe.origin || local.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(local.hostname)) {
++      throw new Error("Expected an HTTP loopback origin for stripePlugin");
++    }
++    stripePlugin = { origin: stripe.origin, tokenFile: resolve(dirname(file), stripe.tokenFile) };
++  }
+   const origin = exactOrigin(required("origin"), false);
+   return {
+     origin,
+@@ -124,7 +136,7 @@ export function loadConfig(file: string): ConsoleConfig {
+     issuer: exactIssuer(required("issuer")),
+     clientId: required("clientId"),
+     scopes: required("scopes"),
+-    bind, port, accounts, branding: parseBranding(input.branding),
++    bind, port, accounts, stripePlugin, branding: parseBranding(input.branding),
+     key: Buffer.from(raw, "hex"),
+   };
+ }
+diff --git a/apps/console/view.ts b/apps/console/view.ts
+index 640f4e62..5b4bafa1 100644
+--- a/apps/console/view.ts
++++ b/apps/console/view.ts
+@@ -53,7 +53,7 @@ const styles = designStyles();
+ 
+ // Keep the active route and deployment scoped to this request, including
+ // nested error views and concurrent Console/operator handlers.
+-export function withShell(settings: Omit<Shell, "path" | "icons" | "locale" | "theme">, handle: (request: Request) => Promise<Response>) {
++export function withShell(settings: Omit<Shell, "path" | "icons" | "locale" | "theme"> & { fallbackLocale?: (path: string) => Shell["locale"] | undefined }, handle: (request: Request) => Promise<Response>) {
+   const branding = parseBranding(settings.branding);
+   const css = styles + brandStyles(branding);
+   const icons = faviconAssets(branding);
+@@ -68,7 +68,7 @@ export function withShell(settings: Omit<Shell, "path" | "icons" | "locale" | "t
+         }));
+       }
+     }
+-    return context.run({ ...settings, branding, path, icons: icons.links, theme: preferences(request, branding).theme, locale: requestLocale(request.headers, branding?.defaultLocale) }, handle, request);
++    return context.run({ ...settings, branding, path, icons: icons.links, theme: preferences(request, branding).theme, locale: requestLocale(request.headers, branding?.defaultLocale ?? settings.fallbackLocale?.(path)) }, handle, request);
+   };
+ }
+ 
+diff --git a/apps/operator/README.md b/apps/operator/README.md
+index 012d5f6d..e4cbd7ec 100644
+--- a/apps/operator/README.md
++++ b/apps/operator/README.md
+@@ -761,3 +761,81 @@ Apply migration 0072 after 0071 for instance display names. The operator
+ list resolves the name from the instance revision in the authorized catalog.
+ The customer API returns it with the list and detail data. Both retain slugs
+ as identifiers.
++
++## Stripe sandbox (optional)
++
++Add this field to the **operator** configuration only. Place the Stripe service
++in the same network namespace and keep the billing port off public ingress.
++
++```json
++{
++  "stripePlugin": {
++    "origin": "http://127.0.0.1:8099",
++    "tokenFile": "/run/secrets/stripe-operator-token"
++  }
++}
++```
++
++Use a dedicated random 32-byte value encoded as 64 lowercase hex characters.
++The regular file must be owned by the operator service user and private
++(mode 0600 or 0400). Configure the same value as the plugin operator token.
++Keep the Stripe API key in the plugin only.
++
++Set the Connect redirect URI in Stripe and the plugin to the exact public
++operator origin followed by its optional base path and
++`/plugins/stripe/connect/oauth/callback`. For example, use
++`https://console.example/operator/plugins/stripe/connect/oauth/callback`
++when mounted under `/operator`. Exclude callback query strings from access
++logs. The operator forwards the callback to the private plugin. Keep the
++same plugin process running throughout the ten-minute authorization flow.
++
++Under **Plugins → Stripe sandbox**, named staff can authorize or disconnect
++the installation's Stripe test account and control Checkout and customer
++portal availability. A revision conflict reloads the current settings.
++Omit the field to remove the operator integration. This does not revoke
++an existing grant. Disconnect through the panel first if that is intended.
++
++When the plugin enables its catalog, this page lists test products and lets
++authorized operators create a monthly EUR price including tax. Select direct
++sale with hosted Checkout or Stripe Elements. Managed Payments (MoR) requires
++hosted Checkout without Connect and is subject to Stripe eligibility. Creating
++a product starts no subscription. If the result is uncertain, use **Retry this
++request** to preserve the same details and idempotency key. Check the catalog
++before starting any new request for that product.
++
++**Edit configuration** reads the current sandbox configuration and validates
++its field list against the private `/billing/describe` response. The JSON form
++replaces `/billing/configuration` in full. Keep the revision unchanged, select
++the matching server-side alias under `credentials`, and confirm the update.
++Never paste keys or file paths. Configure key files, database, network and
++TLS bindings at deployment. An active OAuth connection must be disconnected
++before changing accounts. To change terms, publish another offer revision.
++After a conflict, review the latest saved data before editing again.
++
++## Billing operator
++
++Open **Plugins → Billing** (`/plugins/billing/manage`). The page uses Core's
++operator gateway. Named staff can read the policy and replace it with a
++fresh MFA login and the displayed revision. The gateway needs its local
++Billing address, installation ID and separate service credential. No billing
++credential is passed to the browser or stored in the operator UI.
++
++Enable the policy, set the provisioned installation ID, and allow `describe`
++to discover the action schemas. Only operations allowed by the policy and
++reported by the plugin appear. Allow `snapshot` for current billing revisions
++and the settings template. Choose an action, load its schema and edit the
++request JSON. Writes require explicit confirmation. Preserve the operation
++ID and payload across retries and check the audit history after timeouts.
++Private Checkout and Portal links are never displayed by this editor.
++Use a trusted checkout client to consume the session directly.
++
++### Operator plugin localization
++
++Stripe, Billing and the plugin list use English
++when neither a locale cookie, a supported browser language nor branding
++selects a language. The rest of the console keeps its existing locale policy.
++Use English gettext literals for Stripe and Billing copy and keep provider data unchanged.
++Run `python3 apps/operator/locale/compile.py` with GNU gettext including
++TypeScript support. Translate new strings in `apps/operator/locale/de.po`
++and rerun until msgfmt and msgcmp pass. The generated TypeScript catalog
++is compiled from the MO file and bundled into the operator.
+diff --git a/apps/operator/billing.test.ts b/apps/operator/billing.test.ts
+new file mode 100644
+index 00000000..ed51d0d5
+--- /dev/null
++++ b/apps/operator/billing.test.ts
+@@ -0,0 +1,124 @@
++import { expect, test } from "bun:test";
++import { randomBytes } from "node:crypto";
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { chromium } from "playwright";
++import { loadConfig, now, sealCookie, type Fetch } from "../console/auth.js";
++import { createOperator, stepUpCookies } from "./server.js";
++import { billingPath } from "./billing.js";
++
++const origin = "https://staff.example", coreOrigin = "http://127.0.0.1:8090";
++const policy = { enabled: true, installation_id: "123", grants: [], actions: ["snapshot", "describe", "configure", "checkout"] };
++const settings = { enabled: true, providers: ["stripe"], grace_days: 3, invoice_terms_days: 14, automation: null };
++
++function fixture(basePath: string) {
++  const dir = mkdtempSync(join(tmpdir(), "billing-operator-"));
++  const file = join(dir, "config.json");
++  writeFileSync(join(dir, "key"), randomBytes(32).toString("hex"), {mode:0o600});
++  writeFileSync(file, JSON.stringify({origin, coreOrigin, basePath, issuer:origin, clientId:"staff",
++    scopes:"openid", sessionKeyFile:"key"}));
++  const config = loadConfig(file);
++  const cookie = sealCookie(config, (basePath ? "__Secure-" : "__Host-") + "spitzli-operator-session",
++    { csrf:"fixture",accessToken:"operator-token" }, now()+60, basePath || "/").split(";")[0]!;
++  const mfa = stepUpCookies(config, "id.token.fixture").map(c => c.split(";")[0]).join("; ");
++  const control = { named:true, writeStatus:200 };
++  const writes: Request[] = [];
++  const fetcher: Fetch = async (url, init) => {
++    const req = new Request(url, init);
++    expect(req.headers.get("authorization")).toBe("Bearer operator-token");
++    expect(req.headers.has("cookie")).toBeFalse();
++    expect(req.redirect).toBe("error");
++    if (url === coreOrigin + "/v1/operator/plugins") return Response.json({items:[]});
++    const action = new URL(url).pathname.split("/").pop();
++    if (action === "policy" && req.method === "GET") return control.named
++      ? Response.json({revision:2,policy}, {headers:{etag:'"2"'}}) : new Response(null,{status:403});
++    if (action === "describe") return Response.json({available_providers:["stripe"],
++      actions:{describe:{},snapshot:{},configure:{type:"object"},checkout:{},cancel:{}}});
++    if (action === "snapshot") return Response.json({revision:6, result:{settings,
++      session_id:"no-session", url:"https://example.test/secret", client_secret:"no-secret"}});
++    writes.push(req);
++    return Response.json({ url:"https://example.test/secret", client_secret:"no-secret" }, {status:control.writeStatus});
++  };
++  const app = createOperator(config,fetcher);
++  const get = (path = billingPath, locale = "") => app(new Request(origin+basePath+path,
++    {headers:{cookie,"accept-language":locale}}));
++  const post = (values:Record<string,string>, step = false) => app(new Request(origin+basePath+billingPath,
++    {method:"POST", headers:{cookie:cookie + (step ? "; "+mfa : ""), origin},
++      body:new URLSearchParams({csrf:"fixture",policy_revision:"2",input:"{}",...values})}));
++  return {app,get,post,control,writes,cookie,remove:()=>rmSync(dir,{recursive:true,force:true})};
++}
++
++for (const base of ["","/operator"]) {
++  test("Billing policy, CSRF, named staff and scope at " + (base || "/"), async () => {
++    const f = fixture(base);
++    try {
++      expect(await (await f.get("/plugins")).text()).toContain(`href="${base + billingPath}"`);
++      expect((await f.app(new Request(origin + base + billingPath))).status).toBe(303);
++      f.control.named=false;
++      expect((await f.get()).status).toBe(403);
++      expect((await f.post({action:"configure",confirm:"configure"})).status).toBe(403);
++      f.control.named=true;
++      const html = await (await f.get()).text();
++      expect(html).toContain('<html lang="en"');
++      expect(html).toContain("Billing operations");
++      expect(html).not.toContain('value="cancel"');
++      expect(html).not.toContain("operator-token");
++      const save = {action:"policy",input:JSON.stringify(policy),confirm:"policy"};
++      expect((await f.post(save)).status).toBe(403);
++      expect((await f.post({...save,csrf:"other"},true)).status).toBe(403);
++      expect((await f.post({...save,policy_revision:"1"},true)).status).toBe(409);
++      expect((await f.post({action:"cancel",confirm:"cancel"})).status).toBe(403);
++      expect((await f.post({action:"checkout"})).status).toBe(400);
++      expect((await f.post({action:"configure",confirm:"configure",input:'{"client_secret":"oops"}'})).status).toBe(400);
++      expect(f.writes).toHaveLength(0);
++      expect((await f.post(save,true)).headers.get("location")).toBe(base+billingPath);
++      expect(f.writes[0]!.method).toBe("PUT");
++      expect(f.writes[0]!.headers.get("if-match")).toBe('"2"');
++      expect(f.writes[0]!.headers.get("x-spitzli-step-up")).toBe("id.token.fixture");
++      expect(await f.writes[0]!.json()).toEqual(policy);
++      const data = await (await f.post({action:"snapshot"})).text();
++      expect(data).toContain("invoice_terms_days");
++      for (const word of ["no-session","no-secret","example.test/secret"]) expect(data).not.toContain(word);
++      f.control.writeStatus=503;
++      const denied = await f.post({action:"checkout",confirm:"checkout"});
++      expect(denied.status).toBe(503);
++      expect(await denied.text()).not.toContain("no-secret");
++      expect(f.writes[1]!.headers.has("x-spitzli-step-up")).toBeFalse();
++    } finally {f.remove();}
++  });
++}
++
++test("Mounted German billing settings form submits one confirmed revision", async () => {
++  const f = fixture("/operator");
++  const browser = await chromium.launch();
++  try {
++    const page = await browser.newPage({locale:"de"});
++    page.setDefaultTimeout(1800);
++    await page.route("**/*",async route=>{
++      const req=route.request();
++      if (new URL(req.url()).origin!==origin) return route.abort();
++      const response=await f.app(new Request(req.url(), {method:req.method(), body:req.postData(),
++        headers:{...req.headers(),cookie:f.cookie,"accept-language":"de"}}));
++      if (response.status===303) return route.fulfill({status:204});
++      return route.fulfill({status:response.status,headers:Object.fromEntries(response.headers),body:Buffer.from(await response.arrayBuffer())});
++    });
++    await page.goto(origin+"/operator"+billingPath);
++    await page.getByRole("combobox").selectOption("configure");
++    await page.getByRole("button",{name:"Schema laden"}).click();
++    const area=page.getByLabel("Anfrage als JSON");
++    const input=JSON.parse(await area.inputValue());
++    expect(input.data).toEqual(settings);
++    expect(input.expected_revision).toBe(6);
++    expect(input.operation_id).toMatch(/^[a-f0-9]{32}$/);
++    expect(f.writes).toHaveLength(0);
++    input.data.grace_days=7;
++    await area.fill(JSON.stringify(input));
++    await page.getByLabel("Aktion bestätigen",{exact:false}).check();
++    const submitted=page.waitForResponse(r=>r.request().method()==="POST");
++    await page.getByRole("button",{name:/Aktion ausführen/}).click();
++    expect((await submitted).status()).toBe(204);
++    expect(f.writes).toHaveLength(1);
++    expect(await f.writes[0]!.json()).toEqual(input);
++  } finally {await browser.close();f.remove();}
++});
+diff --git a/apps/operator/billing.ts b/apps/operator/billing.ts
+new file mode 100644
+index 00000000..e36f0d50
+--- /dev/null
++++ b/apps/operator/billing.ts
+@@ -0,0 +1,172 @@
++import { randomBytes } from "node:crypto";
++import type { ConsoleConfig, Fetch } from "../console/auth.js";
++import { escaping as e, fail, go, page } from "../console/view.js";
++import { gettext } from "./stripe-gettext.js";
++
++export const billingPath = "/plugins/billing/manage";
++type Session = { accessToken: string; csrf: string };
++type Data = Record<string, unknown>;
++type Policy = { enabled: boolean; installation_id: string; actions: string[]; grants: unknown[] };
++const initial: Policy = { enabled: false, installation_id: "", actions: ["describe", "snapshot", "configure"], grants: [] };
++const isObject = (value: unknown): value is Data => !!value && typeof value === "object" && !Array.isArray(value);
++const actionName = /^[a-z][a-z_]{0,63}$/;
++const pretty = (value: unknown) => e(JSON.stringify(value, null, 2));
++const parent = () => ({ parent: { href: "/plugins", label: gettext("Back to plugins") } });
++const title = () => gettext("Billing");
++const readOnly = new Set(["describe", "snapshot", "quote", "entitlement", "invoices", "audit"]);
++const hidden = (name: string) => /secret|token|password|credential|authorization|cookie|private.?key|api.?key|session|url|dsn/i.test(name);
++const sensitive = (value: string) => /https?:\/\/|(?:sk|rk)_(?:test|live)_|whsec_|bearer\s|_secret_/i.test(value);
++
++// Never print raw API errors or session responses. Scrub provider fields in
++// successful read data before rendering. Keep identifiers as decimal strings.
++function safe(value: unknown): unknown {
++  if (typeof value === "string" && sensitive(value)) return "…";
++  if (Array.isArray(value)) return value.map(safe);
++  if (!isObject(value)) return value;
++  return Object.fromEntries(Object.entries(value).filter(([key]) => !hidden(key) && !sensitive(key))
++    .map(([key, item]) => [key, safe(item)]));
++}
++
++function parseInput(raw: string): Data | undefined {
++  try {
++    const input: unknown = JSON.parse(raw, (key, value: unknown) => {
++      if (hidden(key) || sensitive(key) || (typeof value === "string" && sensitive(value))
++        || (typeof value === "number" && !Number.isSafeInteger(value))) throw new Error();
++      return value;
++    });
++    if (isObject(input)) return input;
++  } catch { /* Do not reflect the rejected payload. */ }
++}
++
++function problem(status: number, message: string) {
++  return page(title(), `<section><p role="alert">${e(message)}</p>
++    <a href="${billingPath}">${gettext("Review billing")}</a></section>`, status, parent());
++}
++
++function reauthenticate() {
++  return page(title(), `<section><p role="alert">${gettext("Sign in again with MFA before changing the billing policy.")}</p>
++    <a href="/login?next=${billingPath}">${gettext("Sign in again")}</a></section>`, 403, parent());
++}
++
++function formStart(csrf: string, revision: number, method: string) {
++  return `<form method="post" action="${billingPath}">
++    <input type="hidden" name="csrf" value="${e(csrf)}">
++    <input type="hidden" name="policy_revision" value="${revision}">
++    <input type="hidden" name="action" value="${e(method)}">`;
++}
++
++function policyPanel(policy: Policy, revision: number, csrf: string) {
++  return `<section><h2>${gettext("Installation policy")}</h2>
++    <p>${policy.enabled ? gettext("Enabled") : gettext("Disabled")} · ${gettext("Policy revision")} ${revision}</p>
++    <details${revision === 0 ? " open" : ""}><summary>${gettext("Edit policy")}</summary>
++    <p>${gettext("Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision.")}</p>
++    ${formStart(csrf, revision, "policy")}
++    <label>${gettext("Policy JSON")}<textarea name="input" required rows="14" spellcheck="false">${pretty(policy)}</textarea></label>
++    <label><input type="checkbox" name="confirm" required value="policy">${gettext("Apply this policy to the installation. Fresh MFA is required.")}</label>
++    <button type="submit">${gettext("Save policy")}</button></form></details></section>`;
++}
++
++function actionPanel(actions: Data, providers: string[], selected: string, revision: number, csrf: string, snapshot?: Data) {
++  const keys = Object.keys(actions);
++  if (!keys.length) return `<section><p>${gettext("Enable billing and allow describe to load operations.")}</p></section>`;
++  const name = keys.includes(selected) ? selected : keys.includes("snapshot") ? "snapshot" : keys[0]!;
++  const write = !readOnly.has(name);
++  const settings = isObject(snapshot?.result) && isObject(snapshot.result.settings)
++    ? parseInput(JSON.stringify(snapshot.result.settings)) : undefined;
++  const data = name === "configure" ? settings ?? {
++    enabled: false, providers: [], invoice_terms_days: 14, grace_days: 3, automation: null,
++  } : {};
++  const initialInput = write ? { operation_id: randomBytes(16).toString("hex"),
++    expected_revision: snapshot?.revision ?? null, data } : {};
++  return `<section><h2>${gettext("Billing operations")}</h2>
++    <p>${gettext("Available providers")} · ${providers.map(e).join(", ") || "—"}</p>
++    <form class="actions" method="get" action="${billingPath}">
++      <label>${gettext("Operation")}<select name="method">${keys.map(key =>
++        `<option value="${key}"${name === key ? " selected" : ""}>${key}</option>`).join("")}</select></label>
++      <button type="submit">${gettext("Load schema")}</button></form>
++    <details><summary>${gettext("Request schema")} · <code>${name}</code></summary><pre>${pretty(safe(actions[name]))}</pre></details>
++    <p class="notice">${gettext("Use integer minor units and string IDs. Never enter access keys or session data.")}</p>
++    ${formStart(csrf, revision, name)}
++    <label>${gettext("Request JSON")}<textarea name="input" required rows="${write ? 13 : 4}" spellcheck="false">${pretty(initialInput)}</textarea></label>
++    ${write ? `<label><input type="checkbox" name="confirm" value="${name}" required>${gettext("Confirm this operation")} · <code>${name}</code></label>
++      <p class="notice">${gettext("Keep the operation ID and request unchanged when retrying an unconfirmed write.")}</p>` : ""}
++    <button type="submit">${write ? gettext("Run operation") : gettext("Read data")} · ${name}</button></form></section>`;
++}
++
++export async function billingPanel(config: ConsoleConfig, fetcher: Fetch, request: Request,
++  session: Session, stepUp?: string, form?: FormData) {
++  const url = new URL(request.url);
++  const call = (action: string, body?: string, extra?: Record<string, string>) =>
++    fetcher(config.coreOrigin + "/v1/operator/billing/" + action, {
++      method: body === undefined ? "GET" : action === "policy" ? "PUT" : "POST",
++      headers: { authorization: `Bearer ${session.accessToken}`, "content-type": "application/json", ...extra },
++      body, redirect: "error", signal: AbortSignal.timeout(body === undefined ? 6000 : 70_000),
++    });
++  const conflict = () => problem(409, gettext("The revision has changed. Check the latest policy and billing data before retrying."));
++  const failed = () => problem(503, gettext("Billing did not confirm the request. Check the audit history before retrying a write."));
++  try {
++    // Core's policy endpoint denies service credentials. Verify the current
++    // named staff session on every read and before forwarding any write.
++    const response = await call("policy");
++    if (response.status === 401 || response.status === 403) return fail(response.status);
++    if (!response.ok) return failed();
++    const doc = await response.json() as {revision: number; policy: Policy | null};
++    const revision = doc.revision;
++    const policy = doc.policy ?? initial;
++    if (!Number.isSafeInteger(revision) || revision < 0 || response.headers.get("etag") !== `"${revision}"`
++      || typeof policy.enabled !== "boolean" || !Array.isArray(policy.actions)
++      || !policy.actions.every(a => typeof a === "string" && actionName.test(a))
++      || !parseInput(JSON.stringify(policy))) return failed();
++    const get = (key: string) => form?.getAll(key).length === 1 ? form.get(key) : undefined;
++    const method = get("action"), raw = get("input");
++    if (form && get("policy_revision") !== String(revision)) return conflict();
++    if (form && (typeof method !== "string" || typeof raw !== "string" || !parseInput(raw)))
++      return problem(400, gettext("Enter a JSON object without credentials or unsafe numbers."));
++    if (form && method === "policy") {
++      if (get("confirm") !== "policy") return fail(400);
++      if (!stepUp) return reauthenticate();
++      const saved = await call("policy", String(raw), { "if-match": `"${revision}"`, "x-spitzli-step-up": stepUp });
++      if (saved.status === 403) return reauthenticate();
++      if (saved.status === 412) return conflict();
++      return saved.ok ? go(billingPath) : saved.status >= 500 ? failed() : fail(400);
++    }
++    const actions: Data = Object.create(null);
++    const providers: string[] = [];
++    let snapshot: Data | undefined;
++    let message = "";
++    if (policy.enabled && policy.actions.includes("describe")) {
++      const discovery = await call("describe", "{}");
++      if (discovery.ok) {
++        const description = await discovery.json() as Data;
++        if (!isObject(description.actions)) return failed();
++        for (const name of policy.actions) {
++          if (name !== "policy" && Object.hasOwn(description.actions, name) && isObject(description.actions[name]))
++            actions[name] = description.actions[name];
++        }
++        if (Array.isArray(description.available_providers))
++          providers.push(...description.available_providers.filter(p => typeof p === "string" && /^[\w.-]{1,128}$/.test(p)));
++      } else message = `<p role="alert">${gettext("The billing service is unavailable. The installation policy can still be edited.")}</p>`;
++    }
++    const selected = url.searchParams.get("method") ?? "";
++    if (form && typeof method === "string" && typeof raw === "string") {
++      if (!Object.hasOwn(actions, method)) return fail(403);
++      const write = !readOnly.has(method);
++      if (write && get("confirm") !== method) return fail(400);
++      const result = await call(method, raw);
++      if (result.status === 409 || result.status === 412) return conflict();
++      if (!result.ok) return result.status >= 500 ? failed() : fail(result.status === 403 ? 403 : 400);
++      if (write) {
++        await result.body?.cancel();
++        return go(billingPath + "?method=" + method);
++      }
++      message = `<section><h2>${gettext("Result")} · ${e(method)}</h2><pre>${pretty(safe(await result.json()))}</pre></section>`;
++
++    }
++    if (Object.hasOwn(actions, selected) && !readOnly.has(selected) && Object.hasOwn(actions, "snapshot")) {
++      const current = await call("snapshot", "{}");
++      if (current.ok) snapshot = await current.json() as Data;
++    }
++    return page(title(), policyPanel(policy, revision, session.csrf) + message
++      + actionPanel(actions, providers, typeof method === "string" ? method : selected, revision, session.csrf, snapshot), 200, parent());
++  } catch { return failed(); }
++}
+diff --git a/apps/operator/locale/compile.py b/apps/operator/locale/compile.py
+new file mode 100644
+index 00000000..8e64e494
+--- /dev/null
++++ b/apps/operator/locale/compile.py
+@@ -0,0 +1,29 @@
++"""Extract Stripe and billing operator messages and compile the German PO for Bun."""
++import gettext
++import json
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parent
++def run(*args):
++    subprocess.run(args, cwd=root, check=True)
++
++with tempfile.TemporaryDirectory() as work:
++    mo = Path(work) / "de.mo"
++    run("xgettext", "--language=TypeScript", "--from-code=UTF-8", "--keyword=",
++        "--keyword=gettext", "--no-wrap", "--omit-header",
++        "-o", "stripe.pot", "../stripe.ts", "../stripe-products.ts", "../stripe-configuration.ts", "../billing.ts", "../server.ts")
++    pot = root / "stripe.pot"
++    pot.write_text('msgid ""\nmsgstr ""\n"Content-Type: text/plain; charset=UTF-8\\n"\n\n' + pot.read_text())
++    run("msgmerge", "--quiet", "--no-fuzzy-matching", "--no-wrap", "--update",
++        "--backup=none", "de.po", "stripe.pot")
++    run("msgfmt", "--check", "-o", mo, "de.po")
++    run("msgcmp", "de.po", "stripe.pot")
++    with mo.open("rb") as stream:
++        translations = gettext.GNUTranslations(stream)
++    keys = [json.loads(line[6:]) for line in (root / "stripe.pot").read_text().splitlines()
++            if line.startswith("msgid ") and line != 'msgid ""']
++    catalog = {key: translations.gettext(key) for key in keys}
++    (root / "de.ts").write_text("// Generated from de.po by compile.py.\nexport const de = "
++        + json.dumps(catalog, ensure_ascii=False, indent=2) + " as const;\n")
+diff --git a/apps/operator/locale/de.po b/apps/operator/locale/de.po
+new file mode 100644
+index 00000000..65046c43
+--- /dev/null
++++ b/apps/operator/locale/de.po
+@@ -0,0 +1,375 @@
++msgid ""
++msgstr ""
++"Project-Id-Version: stripe 0.1.0\n"
++"PO-Revision-Date: 2026-12-20 00:00+0100\n"
++"Last-Translator: Spitzli Development\n"
++"Language-Team: German\n"
++"Language: de\n"
++"MIME-Version: 1.0\n"
++"Content-Type: text/plain; charset=UTF-8\n"
++"Content-Transfer-Encoding: 8bit\n"
++"Plural-Forms: nplurals=2; plural=(n != 1);\n"
++
++#: ../stripe.ts:12 ../billing.ts:14
++msgid "Back to plugins"
++msgstr "Zu den Plugins"
++
++#: ../stripe.ts:31 ../stripe-configuration.ts:89
++msgid "Direct API key"
++msgstr "Direkt über API-Schlüssel"
++
++#: ../stripe.ts:31
++msgid "Connected"
++msgstr "Verbunden"
++
++#: ../stripe.ts:31
++msgid "Disconnected"
++msgstr "Nicht verbunden"
++
++#: ../stripe.ts:33
++msgid "Disconnect"
++msgstr "Verbindung trennen"
++
++#: ../stripe.ts:33
++msgid "Stripe Connect will revoke access to this test account. Checkout and the customer portal will become unavailable."
++msgstr "Stripe Connect widerruft den Zugriff für dieses Testkonto. Checkout und Kundenportal sind danach nicht mehr verfügbar."
++
++#: ../stripe.ts:33
++msgid "Revoke access"
++msgstr "Zugriff widerrufen"
++
++#: ../stripe.ts:35 ../stripe.ts:127
++msgid "Connect Stripe"
++msgstr "Stripe verbinden"
++
++#: ../stripe.ts:36
++msgid "Configuration has changed. Check the current values before saving."
++msgstr "Die Konfiguration wurde zwischenzeitlich geändert. Prüfe die aktuellen Werte vor dem Speichern."
++
++#: ../stripe.ts:36
++msgid "Stripe could not confirm the change. Check the connection status and try again."
++msgstr "Stripe konnte die Änderung nicht bestätigen. Prüfe den Verbindungsstatus und versuche es erneut."
++
++#: ../stripe.ts:37 ../stripe.ts:136 ../stripe-products.ts:102 ../server.ts:73
++msgid "Stripe sandbox"
++msgstr "Stripe-Sandbox"
++
++#: ../stripe.ts:39
++msgid "These settings apply to the entire installation. All payments use test mode."
++msgstr "Diese Einstellungen gelten für die gesamte Installation. Alle Zahlungen laufen im Testmodus."
++
++#: ../stripe.ts:40
++msgid "Stripe account"
++msgstr "Stripe-Konto"
++
++#: ../stripe.ts:42
++msgid "Offer revisions"
++msgstr "Angebotsversionen"
++
++#: ../stripe.ts:43
++msgid "Mapped customers"
++msgstr "Zugeordnete Kunden"
++
++#: ../stripe.ts:45
++msgid "Plugin settings"
++msgstr "Plugin-Einstellungen"
++
++#: ../stripe.ts:46
++msgid "Stripe settings saved."
++msgstr "Stripe-Einstellungen gespeichert."
++
++#: ../stripe.ts:47
++msgid "Save settings"
++msgstr "Einstellungen speichern"
++
++#: ../stripe.ts:49
++msgid "Enable Checkout"
++msgstr "Checkout aktivieren"
++
++#: ../stripe.ts:50
++msgid "Enable customer portal"
++msgstr "Kundenportal aktivieren"
++
++#: ../stripe.ts:127
++msgid "Approve read and write access at Stripe within ten minutes."
++msgstr "Bestätige den Lese- und Schreibzugriff bei Stripe innerhalb von zehn Minuten."
++
++#: ../stripe.ts:128
++msgid "Continue to Stripe"
++msgstr "Weiter zu Stripe"
++
++#: ../stripe.ts:136
++msgid "The Stripe plugin is unavailable."
++msgstr "Das Stripe-Plugin ist nicht erreichbar."
++
++#: ../stripe-products.ts:16 ../stripe-products.ts:53
++msgid "Direct sale"
++msgstr "Direktverkauf"
++
++#: ../stripe-products.ts:16 ../stripe-products.ts:54
++msgid "Managed Payments (MoR)"
++msgstr "Managed Payments (MoR)"
++
++#: ../stripe-products.ts:17 ../stripe-products.ts:57
++msgid "Hosted by Stripe"
++msgstr "Bei Stripe gehostet"
++
++#: ../stripe-products.ts:28
++msgid "No products yet."
++msgstr "Noch keine Produkte angelegt."
++
++#: ../stripe-products.ts:30 ../stripe-products.ts:45
++msgid "Product name"
++msgstr "Produktname"
++
++#: ../stripe-products.ts:30 ../stripe-products.ts:46
++msgid "Monthly price in EUR"
++msgstr "Monatspreis in EUR"
++
++#: ../stripe-products.ts:31 ../stripe-products.ts:52
++msgid "Sales model"
++msgstr "Verkaufsmodell"
++
++#: ../stripe-products.ts:31 ../stripe-products.ts:56
++msgid "Checkout experience"
++msgstr "Checkout-Variante"
++
++#: ../stripe-products.ts:32 ../stripe-products.ts:49
++msgid "Stripe tax code"
++msgstr "Stripe-Steuercode"
++
++#: ../stripe-products.ts:44
++msgid "This creates a test product with a monthly price. No subscription will be started."
++msgstr "Du legst ein Testprodukt mit einem monatlichen Preis an. Es wird kein Abonnement abgeschlossen."
++
++#: ../stripe-products.ts:48
++msgid "Enter 0.50 to 999,999.99 EUR without thousands separators."
++msgstr "0,50 bis 999.999,99 EUR. Gib den Betrag ohne Tausendertrennzeichen ein."
++
++#: ../stripe-products.ts:51
++msgid "Find the matching product category at Stripe and enter its code, starting with txcd_ followed by eight digits."
++msgstr "Wähle die passende Produktkategorie bei Stripe und übernimm den Code mit txcd_ und acht Ziffern."
++
++#: ../stripe-products.ts:60
++msgid "Only direct sales are available here with Stripe Connect."
++msgstr "Mit Stripe Connect ist hier nur der Direktverkauf verfügbar."
++
++#: ../stripe-products.ts:60
++msgid "Managed Payments requires hosted Checkout without Stripe Connect here. Stripe determines account eligibility."
++msgstr "Managed Payments ist hier nur mit gehostetem Checkout ohne Stripe Connect verfügbar. Stripe prüft, ob dein Konto dafür zugelassen ist."
++
++#: ../stripe-products.ts:61 ../stripe-products.ts:74 ../stripe-products.ts:100
++msgid "Create product"
++msgstr "Produkt anlegen"
++
++#: ../stripe-products.ts:66
++msgid "Products"
++msgstr "Produkte"
++
++#: ../stripe-products.ts:72
++msgid "Test product and monthly price saved."
++msgstr "Testprodukt und Monatspreis gespeichert."
++
++#: ../stripe-products.ts:75
++msgid "Connect the Stripe account before creating products."
++msgstr "Verbinde zuerst das Stripe-Konto, um Produkte anzulegen."
++
++#: ../stripe-products.ts:77
++msgid "The product catalog could not be loaded."
++msgstr "Der Produktkatalog konnte nicht geladen werden."
++
++#: ../stripe-products.ts:101
++msgid "Check product catalog"
++msgstr "Produktkatalog prüfen"
++
++#: ../stripe-products.ts:113
++msgid "This combination is unavailable. Check the sales model and Checkout experience."
++msgstr "Diese Kombination ist nicht verfügbar. Prüfe Verkaufsmodell und Checkout-Variante."
++
++#: ../stripe-products.ts:113
++msgid "Check the product name, monthly price and tax code."
++msgstr "Prüfe Produktname, Monatspreis und Steuercode."
++
++#: ../stripe-products.ts:118
++msgid "This request is already in use. Check the catalog before creating another product."
++msgstr "Dieser Auftrag ist bereits belegt. Prüfe den Katalog, bevor du ein weiteres Produkt anlegst."
++
++#: ../stripe-products.ts:129
++msgid "Product creation is unconfirmed. Retry this request with the same details. Starting a new request could create a second product."
++msgstr "Stripe hat die Anlage noch nicht bestätigt. Wiederhole denselben Auftrag mit unveränderten Daten. Ein neuer Auftrag kann ein zweites Produkt anlegen."
++
++#: ../stripe-products.ts:133
++msgid "Retry this request"
++msgstr "Denselben Auftrag wiederholen"
++
++#: ../stripe-configuration.ts:83
++msgid "Stripe configuration is unavailable or has an unsupported format."
++msgstr "Die Stripe-Konfiguration ist nicht verfügbar oder hat ein nicht unterstütztes Format."
++
++#: ../stripe-configuration.ts:85 ../stripe-configuration.ts:104
++msgid "Stripe configuration"
++msgstr "Stripe-Konfiguration"
++
++#: ../stripe-configuration.ts:86
++msgid "Configuration revision"
++msgstr "Konfigurationsversion"
++
++#: ../stripe-configuration.ts:87
++msgid "Edit configuration"
++msgstr "Konfiguration bearbeiten"
++
++#: ../stripe-configuration.ts:88
++msgid "Select a server-side credential alias in credentials. Each alias fixes the account and connection type. Never enter secret keys or file paths."
++msgstr "Wähle unter credentials einen serverseitig hinterlegten Alias. Jeder Alias legt Konto und Verbindungsart fest. Gib keine geheimen Schlüssel oder Dateipfade ein."
++
++#: ../stripe-configuration.ts:90
++msgid "Replace the entire configuration. Keep existing offer revisions unchanged and disconnect OAuth before switching accounts."
++msgstr "Die gesamte Konfiguration wird ersetzt. Lass vorhandene Angebotsversionen unverändert und trenne vor einem Kontowechsel die OAuth-Verbindung."
++
++#: ../stripe-configuration.ts:94
++msgid "Configuration JSON"
++msgstr "Konfiguration als JSON"
++
++#: ../stripe-configuration.ts:95
++msgid "Replace all Stripe settings and customer mappings for this installation."
++msgstr "Alle Stripe-Einstellungen und Kundenzuordnungen dieser Installation ersetzen."
++
++#: ../stripe-configuration.ts:96
++msgid "Save configuration"
++msgstr "Konfiguration speichern"
++
++#: ../stripe-configuration.ts:105
++msgid "Review configuration"
++msgstr "Konfiguration prüfen"
++
++#: ../stripe-configuration.ts:106
++msgid "Check the Stripe account, alias, URLs, offers and customer mappings."
++msgstr "Prüfe Stripe-Konto, Alias, URLs, Angebote und Kundenzuordnungen."
++
++#: ../stripe-configuration.ts:107
++msgid "Configuration changed or conflicts with an existing binding. Reload before editing."
++msgstr "Die Konfiguration wurde geändert oder widerspricht einer vorhandenen Zuordnung. Lade die Seite vor dem Bearbeiten neu."
++
++#: ../stripe-configuration.ts:108
++msgid "Stripe did not confirm the configuration. Check the current revision before retrying."
++msgstr "Stripe hat die Konfiguration nicht bestätigt. Prüfe vor einem erneuten Versuch die aktuelle Version."
++
++#: ../billing.ts:15 ../server.ts:72
++msgid "Billing"
++msgstr "Abrechnung"
++
++#: ../billing.ts:43
++msgid "Review billing"
++msgstr "Abrechnung prüfen"
++
++#: ../billing.ts:47
++msgid "Sign in again with MFA before changing the billing policy."
++msgstr "Melde dich erneut mit MFA an, bevor du die Abrechnungsrichtlinie änderst."
++
++#: ../billing.ts:48
++msgid "Sign in again"
++msgstr "Erneut anmelden"
++
++#: ../billing.ts:59
++msgid "Installation policy"
++msgstr "Installationsrichtlinie"
++
++#: ../billing.ts:60
++msgid "Enabled"
++msgstr "Aktiviert"
++
++#: ../billing.ts:60
++msgid "Disabled"
++msgstr "Deaktiviert"
++
++#: ../billing.ts:60
++msgid "Policy revision"
++msgstr "Richtlinienversion"
++
++#: ../billing.ts:61
++msgid "Edit policy"
++msgstr "Richtlinie bearbeiten"
++
++#: ../billing.ts:62
++msgid "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision."
++msgstr "Gib die Installations-ID als Zeichenkette ein. Erlaube describe, um verfügbare Aktionen zu laden. Core begrenzt jede Freigabe auf das gewählte Konto, den Geltungsbereich und die Angebotsversion."
++
++#: ../billing.ts:64
++msgid "Policy JSON"
++msgstr "Richtlinie als JSON"
++
++#: ../billing.ts:65
++msgid "Apply this policy to the installation. Fresh MFA is required."
++msgstr "Diese Richtlinie auf die Installation anwenden. Eine aktuelle MFA-Anmeldung ist erforderlich."
++
++#: ../billing.ts:66
++msgid "Save policy"
++msgstr "Richtlinie speichern"
++
++#: ../billing.ts:71
++msgid "Enable billing and allow describe to load operations."
++msgstr "Aktiviere die Abrechnung und erlaube describe, um Aktionen zu laden."
++
++#: ../billing.ts:81
++msgid "Billing operations"
++msgstr "Abrechnungsaktionen"
++
++#: ../billing.ts:82
++msgid "Available providers"
++msgstr "Verfügbare Anbieter"
++
++#: ../billing.ts:84
++msgid "Operation"
++msgstr "Aktion"
++
++#: ../billing.ts:86
++msgid "Load schema"
++msgstr "Schema laden"
++
++#: ../billing.ts:87
++msgid "Request schema"
++msgstr "Anfrageschema"
++
++#: ../billing.ts:88
++msgid "Use integer minor units and string IDs. Never enter access keys or session data."
++msgstr "Verwende ganze Beträge in der kleinsten Währungseinheit und IDs als Zeichenketten. Gib keine Zugangsschlüssel oder Sitzungsdaten ein."
++
++#: ../billing.ts:90
++msgid "Request JSON"
++msgstr "Anfrage als JSON"
++
++#: ../billing.ts:91
++msgid "Confirm this operation"
++msgstr "Aktion bestätigen"
++
++#: ../billing.ts:92
++msgid "Keep the operation ID and request unchanged when retrying an unconfirmed write."
++msgstr "Behalte die Vorgangs-ID und alle Anfragedaten bei, wenn du einen unbestätigten Schreibvorgang wiederholst."
++
++#: ../billing.ts:93
++msgid "Run operation"
++msgstr "Aktion ausführen"
++
++#: ../billing.ts:93
++msgid "Read data"
++msgstr "Daten lesen"
++
++#: ../billing.ts:105
++msgid "The revision has changed. Check the latest policy and billing data before retrying."
++msgstr "Die Version hat sich geändert. Prüfe vor dem nächsten Versuch die aktuelle Richtlinie und die Abrechnungsdaten."
++
++#: ../billing.ts:106
++msgid "Billing did not confirm the request. Check the audit history before retrying a write."
++msgstr "Die Abrechnung hat die Anfrage nicht bestätigt. Prüfe vor dem erneuten Schreiben das Auditprotokoll."
++
++#: ../billing.ts:124
++msgid "Enter a JSON object without credentials or unsafe numbers."
++msgstr "Gib ein JSON-Objekt ohne Zugangsdaten ein. Verwende nur sicher darstellbare ganze Zahlen."
++
++#: ../billing.ts:148
++msgid "The billing service is unavailable. The installation policy can still be edited."
++msgstr "Der Abrechnungsdienst ist nicht erreichbar. Du kannst die Installationsrichtlinie weiterhin bearbeiten."
++
++#: ../billing.ts:162
++msgid "Result"
++msgstr "Ergebnis"
+diff --git a/apps/operator/locale/de.ts b/apps/operator/locale/de.ts
+new file mode 100644
+index 00000000..ce9f1dd5
+--- /dev/null
++++ b/apps/operator/locale/de.ts
+@@ -0,0 +1,94 @@
++// Generated from de.po by compile.py.
++export const de = {
++  "Back to plugins": "Zu den Plugins",
++  "Direct API key": "Direkt über API-Schlüssel",
++  "Connected": "Verbunden",
++  "Disconnected": "Nicht verbunden",
++  "Disconnect": "Verbindung trennen",
++  "Stripe Connect will revoke access to this test account. Checkout and the customer portal will become unavailable.": "Stripe Connect widerruft den Zugriff für dieses Testkonto. Checkout und Kundenportal sind danach nicht mehr verfügbar.",
++  "Revoke access": "Zugriff widerrufen",
++  "Connect Stripe": "Stripe verbinden",
++  "Configuration has changed. Check the current values before saving.": "Die Konfiguration wurde zwischenzeitlich geändert. Prüfe die aktuellen Werte vor dem Speichern.",
++  "Stripe could not confirm the change. Check the connection status and try again.": "Stripe konnte die Änderung nicht bestätigen. Prüfe den Verbindungsstatus und versuche es erneut.",
++  "Stripe sandbox": "Stripe-Sandbox",
++  "These settings apply to the entire installation. All payments use test mode.": "Diese Einstellungen gelten für die gesamte Installation. Alle Zahlungen laufen im Testmodus.",
++  "Stripe account": "Stripe-Konto",
++  "Offer revisions": "Angebotsversionen",
++  "Mapped customers": "Zugeordnete Kunden",
++  "Plugin settings": "Plugin-Einstellungen",
++  "Stripe settings saved.": "Stripe-Einstellungen gespeichert.",
++  "Save settings": "Einstellungen speichern",
++  "Enable Checkout": "Checkout aktivieren",
++  "Enable customer portal": "Kundenportal aktivieren",
++  "Approve read and write access at Stripe within ten minutes.": "Bestätige den Lese- und Schreibzugriff bei Stripe innerhalb von zehn Minuten.",
++  "Continue to Stripe": "Weiter zu Stripe",
++  "The Stripe plugin is unavailable.": "Das Stripe-Plugin ist nicht erreichbar.",
++  "Direct sale": "Direktverkauf",
++  "Managed Payments (MoR)": "Managed Payments (MoR)",
++  "Hosted by Stripe": "Bei Stripe gehostet",
++  "No products yet.": "Noch keine Produkte angelegt.",
++  "Product name": "Produktname",
++  "Monthly price in EUR": "Monatspreis in EUR",
++  "Sales model": "Verkaufsmodell",
++  "Checkout experience": "Checkout-Variante",
++  "Stripe tax code": "Stripe-Steuercode",
++  "This creates a test product with a monthly price. No subscription will be started.": "Du legst ein Testprodukt mit einem monatlichen Preis an. Es wird kein Abonnement abgeschlossen.",
++  "Enter 0.50 to 999,999.99 EUR without thousands separators.": "0,50 bis 999.999,99 EUR. Gib den Betrag ohne Tausendertrennzeichen ein.",
++  "Find the matching product category at Stripe and enter its code, starting with txcd_ followed by eight digits.": "Wähle die passende Produktkategorie bei Stripe und übernimm den Code mit txcd_ und acht Ziffern.",
++  "Only direct sales are available here with Stripe Connect.": "Mit Stripe Connect ist hier nur der Direktverkauf verfügbar.",
++  "Managed Payments requires hosted Checkout without Stripe Connect here. Stripe determines account eligibility.": "Managed Payments ist hier nur mit gehostetem Checkout ohne Stripe Connect verfügbar. Stripe prüft, ob dein Konto dafür zugelassen ist.",
++  "Create product": "Produkt anlegen",
++  "Products": "Produkte",
++  "Test product and monthly price saved.": "Testprodukt und Monatspreis gespeichert.",
++  "Connect the Stripe account before creating products.": "Verbinde zuerst das Stripe-Konto, um Produkte anzulegen.",
++  "The product catalog could not be loaded.": "Der Produktkatalog konnte nicht geladen werden.",
++  "Check product catalog": "Produktkatalog prüfen",
++  "This combination is unavailable. Check the sales model and Checkout experience.": "Diese Kombination ist nicht verfügbar. Prüfe Verkaufsmodell und Checkout-Variante.",
++  "Check the product name, monthly price and tax code.": "Prüfe Produktname, Monatspreis und Steuercode.",
++  "This request is already in use. Check the catalog before creating another product.": "Dieser Auftrag ist bereits belegt. Prüfe den Katalog, bevor du ein weiteres Produkt anlegst.",
++  "Product creation is unconfirmed. Retry this request with the same details. Starting a new request could create a second product.": "Stripe hat die Anlage noch nicht bestätigt. Wiederhole denselben Auftrag mit unveränderten Daten. Ein neuer Auftrag kann ein zweites Produkt anlegen.",
++  "Retry this request": "Denselben Auftrag wiederholen",
++  "Stripe configuration is unavailable or has an unsupported format.": "Die Stripe-Konfiguration ist nicht verfügbar oder hat ein nicht unterstütztes Format.",
++  "Stripe configuration": "Stripe-Konfiguration",
++  "Configuration revision": "Konfigurationsversion",
++  "Edit configuration": "Konfiguration bearbeiten",
++  "Select a server-side credential alias in credentials. Each alias fixes the account and connection type. Never enter secret keys or file paths.": "Wähle unter credentials einen serverseitig hinterlegten Alias. Jeder Alias legt Konto und Verbindungsart fest. Gib keine geheimen Schlüssel oder Dateipfade ein.",
++  "Replace the entire configuration. Keep existing offer revisions unchanged and disconnect OAuth before switching accounts.": "Die gesamte Konfiguration wird ersetzt. Lass vorhandene Angebotsversionen unverändert und trenne vor einem Kontowechsel die OAuth-Verbindung.",
++  "Configuration JSON": "Konfiguration als JSON",
++  "Replace all Stripe settings and customer mappings for this installation.": "Alle Stripe-Einstellungen und Kundenzuordnungen dieser Installation ersetzen.",
++  "Save configuration": "Konfiguration speichern",
++  "Review configuration": "Konfiguration prüfen",
++  "Check the Stripe account, alias, URLs, offers and customer mappings.": "Prüfe Stripe-Konto, Alias, URLs, Angebote und Kundenzuordnungen.",
++  "Configuration changed or conflicts with an existing binding. Reload before editing.": "Die Konfiguration wurde geändert oder widerspricht einer vorhandenen Zuordnung. Lade die Seite vor dem Bearbeiten neu.",
++  "Stripe did not confirm the configuration. Check the current revision before retrying.": "Stripe hat die Konfiguration nicht bestätigt. Prüfe vor einem erneuten Versuch die aktuelle Version.",
++  "Billing": "Abrechnung",
++  "Review billing": "Abrechnung prüfen",
++  "Sign in again with MFA before changing the billing policy.": "Melde dich erneut mit MFA an, bevor du die Abrechnungsrichtlinie änderst.",
++  "Sign in again": "Erneut anmelden",
++  "Installation policy": "Installationsrichtlinie",
++  "Enabled": "Aktiviert",
++  "Disabled": "Deaktiviert",
++  "Policy revision": "Richtlinienversion",
++  "Edit policy": "Richtlinie bearbeiten",
++  "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision.": "Gib die Installations-ID als Zeichenkette ein. Erlaube describe, um verfügbare Aktionen zu laden. Core begrenzt jede Freigabe auf das gewählte Konto, den Geltungsbereich und die Angebotsversion.",
++  "Policy JSON": "Richtlinie als JSON",
++  "Apply this policy to the installation. Fresh MFA is required.": "Diese Richtlinie auf die Installation anwenden. Eine aktuelle MFA-Anmeldung ist erforderlich.",
++  "Save policy": "Richtlinie speichern",
++  "Enable billing and allow describe to load operations.": "Aktiviere die Abrechnung und erlaube describe, um Aktionen zu laden.",
++  "Billing operations": "Abrechnungsaktionen",
++  "Available providers": "Verfügbare Anbieter",
++  "Operation": "Aktion",
++  "Load schema": "Schema laden",
++  "Request schema": "Anfrageschema",
++  "Use integer minor units and string IDs. Never enter access keys or session data.": "Verwende ganze Beträge in der kleinsten Währungseinheit und IDs als Zeichenketten. Gib keine Zugangsschlüssel oder Sitzungsdaten ein.",
++  "Request JSON": "Anfrage als JSON",
++  "Confirm this operation": "Aktion bestätigen",
++  "Keep the operation ID and request unchanged when retrying an unconfirmed write.": "Behalte die Vorgangs-ID und alle Anfragedaten bei, wenn du einen unbestätigten Schreibvorgang wiederholst.",
++  "Run operation": "Aktion ausführen",
++  "Read data": "Daten lesen",
++  "The revision has changed. Check the latest policy and billing data before retrying.": "Die Version hat sich geändert. Prüfe vor dem nächsten Versuch die aktuelle Richtlinie und die Abrechnungsdaten.",
++  "Billing did not confirm the request. Check the audit history before retrying a write.": "Die Abrechnung hat die Anfrage nicht bestätigt. Prüfe vor dem erneuten Schreiben das Auditprotokoll.",
++  "Enter a JSON object without credentials or unsafe numbers.": "Gib ein JSON-Objekt ohne Zugangsdaten ein. Verwende nur sicher darstellbare ganze Zahlen.",
++  "The billing service is unavailable. The installation policy can still be edited.": "Der Abrechnungsdienst ist nicht erreichbar. Du kannst die Installationsrichtlinie weiterhin bearbeiten.",
++  "Result": "Ergebnis"
++} as const;
+diff --git a/apps/operator/locale/stripe.pot b/apps/operator/locale/stripe.pot
+new file mode 100644
+index 00000000..fe2f95f7
+--- /dev/null
++++ b/apps/operator/locale/stripe.pot
+@@ -0,0 +1,367 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++
++#: ../stripe.ts:12 ../billing.ts:14
++msgid "Back to plugins"
++msgstr ""
++
++#: ../stripe.ts:31 ../stripe-configuration.ts:89
++msgid "Direct API key"
++msgstr ""
++
++#: ../stripe.ts:31
++msgid "Connected"
++msgstr ""
++
++#: ../stripe.ts:31
++msgid "Disconnected"
++msgstr ""
++
++#: ../stripe.ts:33
++msgid "Disconnect"
++msgstr ""
++
++#: ../stripe.ts:33
++msgid "Stripe Connect will revoke access to this test account. Checkout and the customer portal will become unavailable."
++msgstr ""
++
++#: ../stripe.ts:33
++msgid "Revoke access"
++msgstr ""
++
++#: ../stripe.ts:35 ../stripe.ts:127
++msgid "Connect Stripe"
++msgstr ""
++
++#: ../stripe.ts:36
++msgid "Configuration has changed. Check the current values before saving."
++msgstr ""
++
++#: ../stripe.ts:36
++msgid "Stripe could not confirm the change. Check the connection status and try again."
++msgstr ""
++
++#: ../stripe.ts:37 ../stripe.ts:136 ../stripe-products.ts:102 ../server.ts:73
++msgid "Stripe sandbox"
++msgstr ""
++
++#: ../stripe.ts:39
++msgid "These settings apply to the entire installation. All payments use test mode."
++msgstr ""
++
++#: ../stripe.ts:40
++msgid "Stripe account"
++msgstr ""
++
++#: ../stripe.ts:42
++msgid "Offer revisions"
++msgstr ""
++
++#: ../stripe.ts:43
++msgid "Mapped customers"
++msgstr ""
++
++#: ../stripe.ts:45
++msgid "Plugin settings"
++msgstr ""
++
++#: ../stripe.ts:46
++msgid "Stripe settings saved."
++msgstr ""
++
++#: ../stripe.ts:47
++msgid "Save settings"
++msgstr ""
++
++#: ../stripe.ts:49
++msgid "Enable Checkout"
++msgstr ""
++
++#: ../stripe.ts:50
++msgid "Enable customer portal"
++msgstr ""
++
++#: ../stripe.ts:127
++msgid "Approve read and write access at Stripe within ten minutes."
++msgstr ""
++
++#: ../stripe.ts:128
++msgid "Continue to Stripe"
++msgstr ""
++
++#: ../stripe.ts:136
++msgid "The Stripe plugin is unavailable."
++msgstr ""
++
++#: ../stripe-products.ts:16 ../stripe-products.ts:53
++msgid "Direct sale"
++msgstr ""
++
++#: ../stripe-products.ts:16 ../stripe-products.ts:54
++msgid "Managed Payments (MoR)"
++msgstr ""
++
++#: ../stripe-products.ts:17 ../stripe-products.ts:57
++msgid "Hosted by Stripe"
++msgstr ""
++
++#: ../stripe-products.ts:28
++msgid "No products yet."
++msgstr ""
++
++#: ../stripe-products.ts:30 ../stripe-products.ts:45
++msgid "Product name"
++msgstr ""
++
++#: ../stripe-products.ts:30 ../stripe-products.ts:46
++msgid "Monthly price in EUR"
++msgstr ""
++
++#: ../stripe-products.ts:31 ../stripe-products.ts:52
++msgid "Sales model"
++msgstr ""
++
++#: ../stripe-products.ts:31 ../stripe-products.ts:56
++msgid "Checkout experience"
++msgstr ""
++
++#: ../stripe-products.ts:32 ../stripe-products.ts:49
++msgid "Stripe tax code"
++msgstr ""
++
++#: ../stripe-products.ts:44
++msgid "This creates a test product with a monthly price. No subscription will be started."
++msgstr ""
++
++#: ../stripe-products.ts:48
++msgid "Enter 0.50 to 999,999.99 EUR without thousands separators."
++msgstr ""
++
++#: ../stripe-products.ts:51
++msgid "Find the matching product category at Stripe and enter its code, starting with txcd_ followed by eight digits."
++msgstr ""
++
++#: ../stripe-products.ts:60
++msgid "Only direct sales are available here with Stripe Connect."
++msgstr ""
++
++#: ../stripe-products.ts:60
++msgid "Managed Payments requires hosted Checkout without Stripe Connect here. Stripe determines account eligibility."
++msgstr ""
++
++#: ../stripe-products.ts:61 ../stripe-products.ts:74 ../stripe-products.ts:100
++msgid "Create product"
++msgstr ""
++
++#: ../stripe-products.ts:66
++msgid "Products"
++msgstr ""
++
++#: ../stripe-products.ts:72
++msgid "Test product and monthly price saved."
++msgstr ""
++
++#: ../stripe-products.ts:75
++msgid "Connect the Stripe account before creating products."
++msgstr ""
++
++#: ../stripe-products.ts:77
++msgid "The product catalog could not be loaded."
++msgstr ""
++
++#: ../stripe-products.ts:101
++msgid "Check product catalog"
++msgstr ""
++
++#: ../stripe-products.ts:113
++msgid "This combination is unavailable. Check the sales model and Checkout experience."
++msgstr ""
++
++#: ../stripe-products.ts:113
++msgid "Check the product name, monthly price and tax code."
++msgstr ""
++
++#: ../stripe-products.ts:118
++msgid "This request is already in use. Check the catalog before creating another product."
++msgstr ""
++
++#: ../stripe-products.ts:129
++msgid "Product creation is unconfirmed. Retry this request with the same details. Starting a new request could create a second product."
++msgstr ""
++
++#: ../stripe-products.ts:133
++msgid "Retry this request"
++msgstr ""
++
++#: ../stripe-configuration.ts:83
++msgid "Stripe configuration is unavailable or has an unsupported format."
++msgstr ""
++
++#: ../stripe-configuration.ts:85 ../stripe-configuration.ts:104
++msgid "Stripe configuration"
++msgstr ""
++
++#: ../stripe-configuration.ts:86
++msgid "Configuration revision"
++msgstr ""
++
++#: ../stripe-configuration.ts:87
++msgid "Edit configuration"
++msgstr ""
++
++#: ../stripe-configuration.ts:88
++msgid "Select a server-side credential alias in credentials. Each alias fixes the account and connection type. Never enter secret keys or file paths."
++msgstr ""
++
++#: ../stripe-configuration.ts:90
++msgid "Replace the entire configuration. Keep existing offer revisions unchanged and disconnect OAuth before switching accounts."
++msgstr ""
++
++#: ../stripe-configuration.ts:94
++msgid "Configuration JSON"
++msgstr ""
++
++#: ../stripe-configuration.ts:95
++msgid "Replace all Stripe settings and customer mappings for this installation."
++msgstr ""
++
++#: ../stripe-configuration.ts:96
++msgid "Save configuration"
++msgstr ""
++
++#: ../stripe-configuration.ts:105
++msgid "Review configuration"
++msgstr ""
++
++#: ../stripe-configuration.ts:106
++msgid "Check the Stripe account, alias, URLs, offers and customer mappings."
++msgstr ""
++
++#: ../stripe-configuration.ts:107
++msgid "Configuration changed or conflicts with an existing binding. Reload before editing."
++msgstr ""
++
++#: ../stripe-configuration.ts:108
++msgid "Stripe did not confirm the configuration. Check the current revision before retrying."
++msgstr ""
++
++#: ../billing.ts:15 ../server.ts:72
++msgid "Billing"
++msgstr ""
++
++#: ../billing.ts:43
++msgid "Review billing"
++msgstr ""
++
++#: ../billing.ts:47
++msgid "Sign in again with MFA before changing the billing policy."
++msgstr ""
++
++#: ../billing.ts:48
++msgid "Sign in again"
++msgstr ""
++
++#: ../billing.ts:59
++msgid "Installation policy"
++msgstr ""
++
++#: ../billing.ts:60
++msgid "Enabled"
++msgstr ""
++
++#: ../billing.ts:60
++msgid "Disabled"
++msgstr ""
++
++#: ../billing.ts:60
++msgid "Policy revision"
++msgstr ""
++
++#: ../billing.ts:61
++msgid "Edit policy"
++msgstr ""
++
++#: ../billing.ts:62
++msgid "Enter the installation ID as a string. Allow describe to load available operations. Core limits each grant to the selected account, scope and offer revision."
++msgstr ""
++
++#: ../billing.ts:64
++msgid "Policy JSON"
++msgstr ""
++
++#: ../billing.ts:65
++msgid "Apply this policy to the installation. Fresh MFA is required."
++msgstr ""
++
++#: ../billing.ts:66
++msgid "Save policy"
++msgstr ""
++
++#: ../billing.ts:71
++msgid "Enable billing and allow describe to load operations."
++msgstr ""
++
++#: ../billing.ts:81
++msgid "Billing operations"
++msgstr ""
++
++#: ../billing.ts:82
++msgid "Available providers"
++msgstr ""
++
++#: ../billing.ts:84
++msgid "Operation"
++msgstr ""
++
++#: ../billing.ts:86
++msgid "Load schema"
++msgstr ""
++
++#: ../billing.ts:87
++msgid "Request schema"
++msgstr ""
++
++#: ../billing.ts:88
++msgid "Use integer minor units and string IDs. Never enter access keys or session data."
++msgstr ""
++
++#: ../billing.ts:90
++msgid "Request JSON"
++msgstr ""
++
++#: ../billing.ts:91
++msgid "Confirm this operation"
++msgstr ""
++
++#: ../billing.ts:92
++msgid "Keep the operation ID and request unchanged when retrying an unconfirmed write."
++msgstr ""
++
++#: ../billing.ts:93
++msgid "Run operation"
++msgstr ""
++
++#: ../billing.ts:93
++msgid "Read data"
++msgstr ""
++
++#: ../billing.ts:105
++msgid "The revision has changed. Check the latest policy and billing data before retrying."
++msgstr ""
++
++#: ../billing.ts:106
++msgid "Billing did not confirm the request. Check the audit history before retrying a write."
++msgstr ""
++
++#: ../billing.ts:124
++msgid "Enter a JSON object without credentials or unsafe numbers."
++msgstr ""
++
++#: ../billing.ts:148
++msgid "The billing service is unavailable. The installation policy can still be edited."
++msgstr ""
++
++#: ../billing.ts:162
++msgid "Result"
++msgstr ""
+diff --git a/apps/operator/server.ts b/apps/operator/server.ts
+index 1aea243f..129f77f5 100644
+--- a/apps/operator/server.ts
++++ b/apps/operator/server.ts
+@@ -1,3 +1,5 @@
++import { billingPanel, billingPath } from "./billing.js";
++import { gettext } from "./stripe-gettext.js";
+ import { preferenceCookies } from "../console/preferences.js";
+ import { settingsPage } from "../console/settings.js";
+ import { formatNumber, t } from "../console/i18n.js";
+@@ -8,6 +10,7 @@ import {
+ import { copyScript, escaping as e, help, helpHeading, helpLabel, page, withShell } from "../console/view.js";
+ import { editorBundle } from "./editor-bundle.js" with { type: "macro" };
+ import { isOfferingsPath, offeringsPanel, type StepUpState } from "./offerings.js";
++import { stripePanel, stripePath, stripeCallback } from "./stripe.js";
+ import { saasPanel } from "./saas.js";
+ import { customersPanel } from "./customers.js";
+ import { privateReferenceHeaders, referenceAsset, referencePage } from "../api-reference.js";
+@@ -30,7 +33,7 @@ function operatorCookies(config: ConsoleConfig) {
+ const STEP_UP_SECONDS = 600;
+ /** ID tokens can exceed one cookie; two parts hold about 5.6 KB and keep the request headers well below 16 KB. */
+ const STEP_UP_PARTS = 2;
+-const NEXT = /^\/instances\/[1-9][0-9]{0,18}$/;
++const NEXT = /^(?:\/instances\/[1-9][0-9]{0,18}|\/plugins\/billing\/manage)$/;
+ 
+ type Login = { state: string; verifier: string; docs?: boolean; next?: string; expires: number };
+ type StepUp = StepUpState & { expires: number };
+@@ -55,7 +58,7 @@ function pluginPath({ namespace, instance }: PluginTarget) {
+   return namespace ? `/plugins/${namespace}/${instance}` : `/plugins/${instance}`;
+ }
+ 
+-function pluginList(value: unknown): Response {
++function pluginList(value: unknown, stripe: boolean): Response {
+   const items = record(value).items;
+   if (!Array.isArray(items)) return statusPage(503);
+   const links = items.map(record).flatMap(({ namespace, instance, title, version }) => {
+@@ -66,6 +69,8 @@ function pluginList(value: unknown): Response {
+       ? [`<li><a href="${e(path)}">${e(title)}</a> · ${e(instance)} · ${e(version)}</li>`]
+       : [];
+   });
++  links.push(`<li><a href="${billingPath}">${gettext("Billing")}</a></li>`);
++  if (stripe) links.push(`<li><a href="${stripePath}">${gettext("Stripe sandbox")}</a></li>`);
+   return page("Plugins", `<section>${helpHeading(t("approvedPlugins"), t("pluginListHelp"))}${
+     links.length ? `<ul>${links.join("")}</ul>` : `<p>${t("noPluginSettings")}</p>`
+   }</section>`, 200, { parent: { href: "/setup", label: t("backToInstallation") } });
+@@ -343,7 +348,7 @@ export function createOperator(config: ConsoleConfig, fetcher: Fetch = fetch, up
+     return wizard(current, session, saas, typeof settings === "object" ? settings.title : undefined, error);
+   }
+ 
+-  const handle = withShell({ branding: config.branding, operator: true, accounts: false, updates: !!updates }, async (request: Request): Promise<Response> => {
++  const handle = withShell({ branding: config.branding, fallbackLocale: path => path === billingPath || path === "/plugins" || (config.stripePlugin && (path === stripePath || path === stripeCallback)) ? "en" : undefined, operator: true, accounts: false, updates: !!updates }, async (request: Request): Promise<Response> => {
+     try {
+       const url = new URL(request.url);
+       const path = url.pathname;
+@@ -429,13 +434,21 @@ export function createOperator(config: ConsoleConfig, fetcher: Fetch = fetch, up
+           if (!session) return redirect("/");
+           return await setup(session);
+         }
++        if (path === billingPath) {
++          if (!session) return redirect("/");
++          return await billingPanel(config, fetcher, request, session);
++        }
++        if (config.stripePlugin && (path === stripePath || path === stripeCallback)) {
++          if (!session) return redirect("/");
++          return await stripePanel(config, fetcher, request, session);
++        }
+         if (path === "/plugins") {
+           if (!session) return redirect("/");
+           const response = await fetcher(`${config.coreOrigin}/v1/operator/plugins`, {
+             headers: { authorization: `Bearer ${session.accessToken}` },
+             redirect: "error", signal: AbortSignal.timeout(6000),
+           });
+-          return response.ok ? pluginList(await response.json()) : statusPage(response.status);
++          return response.ok ? pluginList(await response.json(), !!config.stripePlugin) : statusPage(response.status);
+         }
+         const target = pluginTarget(path);
+         if (target) {
+@@ -445,15 +458,20 @@ export function createOperator(config: ConsoleConfig, fetcher: Fetch = fetch, up
+         }
+       }
+       const pluginInstance = request.method === "POST" ? pluginTarget(path) : undefined;
+-      if (request.method === "POST" && (path === "/settings" || path === "/setup" || path === "/logout" || path === "/updates" || pluginInstance)) {
++      if (request.method === "POST" && (path === "/settings" || path === "/setup" || path === "/logout" || path === "/updates" || path === billingPath || (config.stripePlugin && path === stripePath) || pluginInstance)) {
+         if (!session || request.headers.get("origin") !== config.origin) return statusPage(403);
+         const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+         if (contentType !== "application/x-www-form-urlencoded") return statusPage(400);
+         const body = await request.arrayBuffer();
+-        if (body.byteLength > 4096) return statusPage(413);
++        if (body.byteLength > (path === billingPath || path === stripePath ? 384 * 1024 : 4096)) return statusPage(413);
+         const form = await new Response(body, { headers: { "content-type": contentType } }).formData();
+         const csrf = form.get("csrf");
+         if (typeof csrf !== "string" || !sameSecret(session.csrf, csrf)) return statusPage(403);
++        if (path === billingPath) {
++          if (form.getAll("csrf").length !== 1) return statusPage(400);
++          return await billingPanel(config, fetcher, request, session, openStepUp(config, request)?.idToken, form);
++        }
++        if (path === stripePath) return await stripePanel(config, fetcher, request, session, form);
+         if (path === "/settings") {
+           const values = preferenceCookies(form, config.branding);
+           return values ? redirect(path, ...values) : statusPage(400);
+diff --git a/apps/operator/stripe-configuration.ts b/apps/operator/stripe-configuration.ts
+new file mode 100644
+index 00000000..08433d26
+--- /dev/null
++++ b/apps/operator/stripe-configuration.ts
+@@ -0,0 +1,123 @@
++import { escaping as e, fail, go, page } from "../console/view.js";
++import { gettext } from "./stripe-gettext.js";
++
++type ObjectMap = Record<string, unknown>;
++type Call = (path: string, value?: object) => Promise<Response>;
++type Profile = { account: string; connected: boolean };
++const fields = ["revision", "account", "credentials", "connect", "customers", "offers", "catalog", "portal_return_url", "portal_configuration"];
++const catalog = ["success_url", "cancel_url", "invoice_countries", "buyer_kinds"];
++const offer = [...catalog, "id", "revision", "environment", "stripe_account", "stripe_price", "stripe_product",
++  "unit_amount", "tax_code", "currency", "sale_mode", "ui_mode"];
++
++function object(value: unknown): value is ObjectMap {
++  return !!value && typeof value === "object" && !Array.isArray(value);
++}
++function exact(value: unknown, names: string[]): value is ObjectMap {
++  return object(value) && Object.keys(value).length === names.length && names.every(k => Object.hasOwn(value, k));
++}
++function text(value: unknown): value is string {
++  return typeof value === "string" && !/(?:sk|rk|pk)_(?:test|live)_|whsec_|_secret_|bearer\s|[\x00-\x1f]|[a-f0-9]{64}/i.test(value);
++}
++const account = (value: unknown) => text(value) && /^acct_[A-Za-z0-9_]+$/.test(value);
++const alias = (value: unknown): value is string => text(value) && /^[A-Za-z0-9_-]{1,64}$/.test(value);
++const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
++function url(value: unknown, callback = false) {
++  if (!text(value)) return false;
++  try {
++    const u = new URL(value);
++    return (u.protocol === "https:" || (callback && u.protocol === "http:" && u.hostname === "127.0.0.1"))
++      && !u.username && !u.password && !u.hash && !/(?:checkout|billing)\.stripe\.com$/i.test(u.hostname)
++      && ![...u.searchParams].some(([key, val]) => /token|secret|session_id|password|key|auth|code/i.test(key) || !text(val));
++  } catch { return false; }
++}
++
++function validMarket(m: ObjectMap) {
++  return url(m.success_url) && url(m.cancel_url)
++    && Array.isArray(m.invoice_countries) && m.invoice_countries.every(v => text(v) && /^[A-Z]{2}$/.test(v))
++    && Array.isArray(m.buyer_kinds) && m.buyer_kinds.every(v => v === "consumer" || v === "business");
++}
++
++// The remote contract advertises the field list. Never compile remote schemas
++// as code or display arbitrary additions to a configuration object.
++function valid(data: unknown, profiles: Record<string, Profile>): data is ObjectMap {
++  if (!exact(data, fields) || !positive(data.revision) || !account(data.account)
++    || !alias(data.credentials) || !Object.hasOwn(profiles, data.credentials)) return false;
++  const profile = profiles[data.credentials]!;
++  if (profile.account !== data.account || profile.connected !== (data.connect !== null)) return false;
++  if (data.connect !== null && !(exact(data.connect, ["client_id", "redirect_uri"])
++     && text(data.connect.client_id) && /^ca_[\w]+$/.test(data.connect.client_id) && url(data.connect.redirect_uri, true))) return false;
++  if (data.catalog !== null && !(exact(data.catalog, catalog) && validMarket(data.catalog))) return false;
++  return url(data.portal_return_url) && (data.portal_configuration === null ||
++    (text(data.portal_configuration) && /^bpc_\w+$/.test(data.portal_configuration)))
++    && object(data.customers) && Object.entries(data.customers).every(([key, value]) =>
++      text(key) && /^[\w.-]{1,128}$/.test(key) && text(value) && /^cus_\w+$/.test(value))
++    && Array.isArray(data.offers) && data.offers.every(o => exact(o, offer) && validMarket(o)
++      && text(o.id) && /^[\w.-]{1,128}$/.test(o.id) && positive(o.revision) && o.environment === "test"
++      && o.stripe_account === data.account && text(o.stripe_price) && /^price_\w+$/.test(o.stripe_price)
++      && text(o.stripe_product) && /^prod_\w+$/.test(o.stripe_product) && positive(o.unit_amount)
++      && text(o.tax_code) && /^txcd_\w+$/.test(o.tax_code) && text(o.currency) && /^[a-z]{3}$/.test(o.currency)
++      && (o.sale_mode === "direct" || o.sale_mode === "managed_payments") && (o.ui_mode === "hosted" || o.ui_mode === "elements"));
++}
++
++async function load(call: Call, sets: unknown) {
++  if (!object(sets)) return;
++  const profiles: Record<string, Profile> = Object.create(null);
++  for (const [name, value] of Object.entries(sets)) {
++    if (!alias(name) || !exact(value, ["account", "connected"]) || !account(value.account) || typeof value.connected !== "boolean") return;
++    profiles[name] = {account:String(value.account), connected:value.connected};
++  }
++  const description = await call("describe");
++  if (!description.ok) return;
++  const doc: unknown = await description.json();
++  if (!object(doc) || doc.version !== 1 || doc.environment !== "test" || !object(doc.actions)
++    || !object(doc.actions.configuration_replace) || !exact(doc.actions.configuration_replace.properties, fields)) return;
++  const response = await call("configuration");
++  if (!response.ok) return;
++  const current: unknown = await response.json();
++  if (valid(current, profiles)) return {current, profiles};
++}
++
++export async function configurationPanel(call: Call, sets: unknown, path: string, csrf: string) {
++  if (sets === undefined) return "";
++  const data = await load(call, sets).catch(() => undefined);
++  if (!data) return `<section><p role="alert">${gettext("Stripe configuration is unavailable or has an unsupported format.")}</p></section>`;
++  const { current, profiles } = data;
++  return `<section><h2>${gettext("Stripe configuration")}</h2>
++    <p>${gettext("Configuration revision")} ${current.revision}</p>
++    <details><summary>${gettext("Edit configuration")}</summary>
++    <p>${gettext("Select a server-side credential alias in credentials. Each alias fixes the account and connection type. Never enter secret keys or file paths.")}</p>
++    <ul>${Object.entries(profiles).map(([name,p]) => `<li><code>${e(name)}</code> · ${e(p.account)} · ${p.connected ? "Stripe Connect" : gettext("Direct API key")}</li>`).join("")}</ul>
++    <p>${gettext("Replace the entire configuration. Keep existing offer revisions unchanged and disconnect OAuth before switching accounts.")}</p>
++    <form method="post" action="${path}">
++      <input type="hidden" name="csrf" value="${e(csrf)}">
++      <input type="hidden" name="revision" value="${current.revision}">
++      <label>${gettext("Configuration JSON")}<textarea spellcheck="false" name="configuration" rows="22" required>${e(JSON.stringify(current,null,2))}</textarea></label>
++      <label><input type="checkbox" name="confirm" value="configuration" required>${gettext("Replace all Stripe settings and customer mappings for this installation.")}</label>
++      <button type="submit" name="action" value="configuration">${gettext("Save configuration")}</button>
++    </form></details></section>`;
++}
++
++export async function replaceConfiguration(call: Call, form: FormData, path: string) {
++  const field = (key:string) => form.getAll(key).length === 1 ? form.get(key) : undefined;
++  const raw = field("configuration"), revision = field("revision");
++  if (field("confirm") !== "configuration" || typeof raw !== "string" || typeof revision !== "string") return fail(400);
++  const issue = (status: number, message:string) => page(gettext("Stripe configuration"),
++    `<section><p role="alert">${e(message)}</p><a href="${path}">${gettext("Review configuration")}</a></section>`, status);
++  const rejected = () => issue(422, gettext("Check the Stripe account, alias, URLs, offers and customer mappings."));
++  const conflict = () => issue(409, gettext("Configuration changed or conflicts with an existing binding. Reload before editing."));
++  const unavailable = () => issue(503, gettext("Stripe did not confirm the configuration. Check the current revision before retrying."));
++  let next: unknown;
++  try { next = JSON.parse(raw); } catch { return rejected(); }
++  const status = await call("status");
++  if (!status.ok) return unavailable();
++  const data = await load(call, (await status.json() as ObjectMap).credential_sets);
++  if (!data) return unavailable();
++  if (!valid(next, data.profiles)) return rejected();
++  if (String(next.revision) !== revision || data.current.revision !== next.revision) return conflict();
++  const response = await call("configuration", next);
++  if (response.status === 409) return conflict();
++  if (!response.ok) return response.status >= 500 ? unavailable() : rejected();
++  const saved: unknown = await response.json();
++  if (!valid(saved, data.profiles) || saved.revision !== Number(revision)+1) return unavailable();
++  return go(path);
++}
+diff --git a/apps/operator/stripe-gettext.ts b/apps/operator/stripe-gettext.ts
+new file mode 100644
+index 00000000..d6b88af7
+--- /dev/null
++++ b/apps/operator/stripe-gettext.ts
+@@ -0,0 +1,7 @@
++import { context } from "../console/i18n.js";
++import { de } from "./locale/de.js";
++
++// The English msgid doubles as the fallback. Only translate application copy.
++export function gettext(msgid: keyof typeof de): string {
++  return context.getStore()?.locale === "de" ? de[msgid] ?? msgid : msgid;
++}
+diff --git a/apps/operator/stripe-products.ts b/apps/operator/stripe-products.ts
+new file mode 100644
+index 00000000..ef0c8c64
+--- /dev/null
++++ b/apps/operator/stripe-products.ts
+@@ -0,0 +1,134 @@
++import { gettext } from "./stripe-gettext.js";
++import { randomBytes } from "node:crypto";
++import { locale } from "../console/i18n.js";
++import { escaping as e, fail, go, page } from "../console/view.js";
++
++type Product = {
++  id: string; name: string; unit_amount: number; tax_code: string;
++  sale_mode: "direct" | "managed_payments"; checkout_ui: "hosted" | "elements";
++  currency: "eur"; stripe_price: string; revision: number;
++};
++type Draft = Omit<Product, "id" | "currency" | "stripe_price" | "revision"> & { attempt_key: string };
++type Call = (path: string, body?: object) => Promise<Response>;
++type Status = { catalog_enabled?: boolean; connect: boolean; authorized: boolean };
++const fields = ["name", "amount", "tax_code", "sale_mode", "checkout_ui", "attempt_key"] as const;
++const price = (cents: number) => new Intl.NumberFormat(locale(), { style: "currency", currency: "EUR" }).format(cents / 100);
++const sale = (value: string) => value === "direct" ? gettext("Direct sale") : gettext("Managed Payments (MoR)");
++const checkout = (value: string) => value === "hosted" ? gettext("Hosted by Stripe") : "Stripe Elements";
++
++function product(value: unknown): value is Product {
++  const item = value as Product | null;
++  return !!item && typeof item.name === "string" && typeof item.id === "string" && typeof item.tax_code === "string"
++    && typeof item.stripe_price === "string" && Number.isSafeInteger(item.revision) && item.currency === "eur"
++    && Number.isSafeInteger(item.unit_amount) && item.unit_amount >= 50 && item.unit_amount <= 99_999_999
++    && ["direct", "managed_payments"].includes(item.sale_mode) && ["hosted", "elements"].includes(item.checkout_ui);
++}
++
++function list(products: Product[]) {
++  if (!products.length) return `<p class="notice">${gettext("No products yet.")}</p>`;
++  return `<div class="table-scroll" tabindex="0"><table><thead><tr>
++    <th scope="col">${gettext("Product name")}</th><th scope="col">${gettext("Monthly price in EUR")}</th>
++    <th scope="col">${gettext("Sales model")}</th><th scope="col">${gettext("Checkout experience")}</th>
++    <th scope="col">${gettext("Stripe tax code")}</th></tr></thead><tbody>
++    ${products.map(p => `<tr><th scope="row">${e(p.name)}<br><code>${e(p.id)}</code> · r${p.revision}</th>
++      <td>${price(p.unit_amount)}<br><code>${e(p.stripe_price)}</code></td>
++      <td>${sale(p.sale_mode)}</td><td>${checkout(p.checkout_ui)}</td><td><code>${e(p.tax_code)}</code></td></tr>`).join("")}
++    </tbody></table></div>`;
++}
++
++function form(path: string, csrf: string, connect: boolean, previous?: FormData) {
++  const value = (key: string) => e(String(previous?.get(key) ?? ""));
++  return `<form method="post" action="${path}">
++    <input type="hidden" name="csrf" value="${e(csrf)}">
++    <input type="hidden" name="attempt_key" value="${previous ? value("attempt_key") : randomBytes(16).toString("hex")}">
++    <p>${gettext("This creates a test product with a monthly price. No subscription will be started.")}</p>
++    <label>${gettext("Product name")}<input name="name" required value="${value("name")}"></label>
++    <label>${gettext("Monthly price in EUR")}<input name="amount" required inputmode="decimal" maxlength="9"
++      pattern="[0-9]{1,6}([.,][0-9]{1,2})?" aria-describedby="price-help" value="${value("amount")}"></label>
++    <p id="price-help" class="notice">${gettext("Enter 0.50 to 999,999.99 EUR without thousands separators.")}</p>
++    <label>${gettext("Stripe tax code")}<input name="tax_code" spellcheck="false" required pattern="txcd_[0-9]{8}"
++      aria-describedby="tax-help" value="${value("tax_code")}"></label>
++    <p id="tax-help" class="notice">${gettext("Find the matching product category at Stripe and enter its code, starting with txcd_ followed by eight digits.")}</p>
++    <label>${gettext("Sales model")}<select name="sale_mode" aria-describedby="sale-help">
++      <option value="direct">${gettext("Direct sale")}</option>
++      ${connect ? "" : `<option value="managed_payments"${value("sale_mode") === "managed_payments" ? " selected" : ""}>${gettext("Managed Payments (MoR)")}</option>`}
++    </select></label>
++    <label>${gettext("Checkout experience")}<select name="checkout_ui" aria-describedby="sale-help">
++      <option value="hosted">${gettext("Hosted by Stripe")}</option>
++      <option value="elements"${value("checkout_ui") === "elements" ? " selected" : ""}>Stripe Elements</option>
++    </select></label>
++    <p id="sale-help" class="notice">${connect ? gettext("Only direct sales are available here with Stripe Connect.") : gettext("Managed Payments requires hosted Checkout without Stripe Connect here. Stripe determines account eligibility.")}</p>
++    <button type="submit" name="action" value="product">${gettext("Create product")}</button></form>`;
++}
++
++export async function catalog(call: Call, status: Status, path: string, csrf: string, notice: string | null) {
++  if (status.catalog_enabled !== true) return "";
++  const heading = `<h2>${gettext("Products")}</h2>`;
++  try {
++    const response = await call("products");
++    const result = response.ok && await response.json() as { products: unknown[] };
++    if (!result || !Array.isArray(result.products) || !result.products.every(product)) throw new Error("Missing products");
++    return `<section id="products">${heading}
++      ${notice === "created" ? `<p role="status">${gettext("Test product and monthly price saved.")}</p>` : ""}
++      ${list(result.products)}
++      ${status.authorized ? `<details><summary>${gettext("Create product")}</summary>${form(path, csrf, status.connect)}</details>`
++        : `<p>${gettext("Connect the Stripe account before creating products.")}</p>`}</section>`;
++  } catch {
++    return `<section>${heading}<p role="alert">${gettext("The product catalog could not be loaded.")}</p></section>`;
++  }
++}
++
++// Parse prices as decimal digits. Do not round a floating-point amount into cents.
++function parse(values: FormData): Draft | undefined {
++  const name = String(values.get("name")).trim();
++  const tax = String(values.get("tax_code")).trim();
++  const amount = String(values.get("amount")).trim();
++  const match = /^([0-9]{1,6})(?:[.,]([0-9]{1,2}))?$/.exec(amount);
++  const cents = match && Number(match[1] + (match[2] ?? "").padEnd(2, "0"));
++  const mode = values.get("sale_mode"), ui = values.get("checkout_ui");
++  if (!name || [...name].length > 100 || /\p{Cc}/u.test(name) || !tax || !/^txcd_[0-9]{8}$/.test(tax)
++    || !cents || cents < 50 || cents > 99_999_999 || (mode !== "direct" && mode !== "managed_payments")
++    || (ui !== "elements" && ui !== "hosted")) return;
++  return { name, tax_code: tax, unit_amount: cents, sale_mode: mode, checkout_ui: ui, attempt_key: String(values.get("attempt_key")) };
++}
++
++export async function createProduct(call: Call, path: string, csrf: string, values: FormData) {
++  if (fields.some(k => values.getAll(k).length !== 1 || typeof values.get(k) !== "string")
++    || !/^[a-f0-9]{32}$/.test(String(values.get("attempt_key")))) return fail(400);
++  const draft = parse(values);
++  const error = (code: number, message: string, content = "") => {
++    const response = page(gettext("Create product"),
++      `<section><p role="alert">${message}</p>${content}<a href="${path}#products">${gettext("Check product catalog")}</a></section>`,
++      code, { parent: { href: path, label: gettext("Stripe sandbox") } });
++    // The default no-referrer error policy also strips Origin from same-origin retry posts.
++    if (content) response.headers.set("Referrer-Policy", "same-origin");
++    return response;
++  };
++  try {
++    const check = await call("status");
++    if (!check.ok) throw new Error("Status unavailable");
++    const status = await check.json() as Status & { environment: string };
++    if (status.catalog_enabled !== true || status.authorized !== true || status.environment !== "test"
++      || typeof status.connect !== "boolean") return fail(403);
++    const correct = (code: number) => error(code, code === 422 ? gettext("This combination is unavailable. Check the sales model and Checkout experience.") : gettext("Check the product name, monthly price and tax code."),
++      form(path, csrf, status.connect, values));
++    if (!draft) return correct(400);
++    if (draft.sale_mode === "managed_payments" && (status.connect || draft.checkout_ui !== "hosted")) return correct(422);
++    const response = await call("products", draft);
++    if (response.status === 409) return error(409, gettext("This request is already in use. Check the catalog before creating another product."));
++    if (response.status === 400 || response.status === 422) return correct(response.status);
++    if (response.status === 200) {
++      const row = await response.json();
++      if (product(row) && row.name === draft.name && row.unit_amount === draft.unit_amount && row.tax_code === draft.tax_code
++        && row.sale_mode === draft.sale_mode && row.checkout_ui === draft.checkout_ui) return go(path + "?notice=created#products");
++    }
++  } catch {
++    // The plugin may already have created a Stripe product before a timeout.
++  }
++  if (!draft) return fail(400);
++  return error(503, gettext("Product creation is unconfirmed. Retry this request with the same details. Starting a new request could create a second product."), `<p>${e(draft.name)} · ${price(draft.unit_amount)} · ${e(draft.tax_code)}
++    · ${sale(draft.sale_mode)} · ${checkout(draft.checkout_ui)}</p>
++    <form method="post" action="${path}"><input type="hidden" name="csrf" value="${e(csrf)}">
++      ${fields.map(key => `<input type="hidden" name="${key}" value="${e(String(values.get(key)))}">`).join("")}
++      <button type="submit" name="action" value="product">${gettext("Retry this request")}</button></form>`);
++}
+diff --git a/apps/operator/stripe.test.ts b/apps/operator/stripe.test.ts
+new file mode 100644
+index 00000000..a406ab60
+--- /dev/null
++++ b/apps/operator/stripe.test.ts
+@@ -0,0 +1,330 @@
++import { expect, test } from "bun:test";
++import { randomBytes } from "node:crypto";
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { loadConfig, now, sealCookie, type Fetch } from "../console/auth.js";
++import { chromium } from "playwright";
++import { createOperator } from "./server.js";
++import { stripePath, stripeCallback } from "./stripe.js";
++
++const origin = "https://staff.example", coreOrigin = "http://127.0.0.1:8090", plugin = "http://127.0.0.1:8099";
++const state = "a".repeat(64), browser = "b".repeat(64);
++const sampleConfiguration = {
++  revision: 3, account:"acct_123", credentials:"default", customers:{"10001":"cus_customer"}, offers:[],
++  connect:{client_id:"ca_fixture",redirect_uri:origin+"/operator/plugins/stripe/connect/oauth/callback"},
++  catalog:null, portal_return_url:"https://shop.example/account",portal_configuration:null,
++};
++function fixture(basePath: string) {
++  const dir = mkdtempSync(join(tmpdir(), "stripe-operator-"));
++  const file = join(dir, "config.json"), token = randomBytes(32).toString("hex");
++  writeFileSync(join(dir, "token"), token, { mode: 0o600 });
++  writeFileSync(join(dir, "key"), randomBytes(32).toString("hex"), { mode: 0o600 });
++  function load(stripePlugin?: unknown) {
++    writeFileSync(file, JSON.stringify({ origin, coreOrigin, basePath, issuer: origin, clientId: "staff",
++      scopes: "openid", sessionKeyFile: "key", stripePlugin }));
++    return loadConfig(file);
++  }
++  const config = load({ origin: plugin, tokenFile: "token" });
++  const session = (csrf = "session-1") => sealCookie(config, (basePath ? "__Secure-" : "__Host-") + "spitzli-operator-session",
++    { csrf, accessToken: "staff" }, now() + 60, basePath || "/").split(";")[0]!;
++  const calls: Request[] = [];
++  const control = { configuration:false, unexpected:false, catalog: false, connect: true, productStatus: 200, namedStaff: true, connected: false, conflict: false, destination: "https://connect.stripe.com",
++    callback: origin + basePath + stripeCallback, cancel: false };
++  const fetcher: Fetch = async (url, init) => {
++    const req = new Request(url, init);
++    if (url === coreOrigin + "/v1/operator/saas") return Response.json({ namedStaff: control.namedStaff });
++    if (url === coreOrigin + "/v1/operator/plugins") return Response.json({ items: [] });
++    calls.push(req);
++    const path = new URL(url).pathname;
++    if (path === "/billing/status") return Response.json({
++      ...(control.configuration ? {credential_sets:{default:{account:"acct_123",connected:true}}} : {}),
++      environment: "test", account: "acct_123", authorized: control.connected, catalog_enabled: control.catalog, connect: control.connect, offers: [], customer_count: 7,
++      settings: { checkout_enabled: true, portal_enabled: false, revision: 3 },
++    });
++    if (path === "/billing/describe") return Response.json({version:1,environment:"test",
++      actions:{configuration_replace:{properties:Object.fromEntries(Object.keys(sampleConfiguration).map(k=>[k,{}]))}}});
++    if (path === "/billing/configuration") {
++      if (req.method === "GET") return Response.json({...sampleConfiguration,
++        ...(control.unexpected ? {api_key:"sk_test_never_display"} : {})});
++      if (req.method === "PUT") {
++        if (control.conflict) return Response.json({diagnostic:"sk_test_never_display"},{status:409});
++        return Response.json({...await req.clone().json() as object,revision:4});
++      }
++      throw new Error("Unexpected request method");
++    }
++    if (path === "/billing/products") {
++      const row = { id: "prod_123", name: "<Coffee>", unit_amount: 1299, tax_code: "txcd_12345678", sale_mode: "direct",
++        checkout_ui: "elements", currency: "eur", stripe_price: "price_123", revision: 1 };
++      if (req.method === "GET") return Response.json({ products: [row] });
++      if (!control.productStatus) throw new Error("private diagnostic");
++      if (control.productStatus !== 200) return new Response("private diagnostic", { status: control.productStatus });
++      return Response.json({ ...row, ...(await req.clone().json() as object) });
++    }
++    if (path === "/billing/connect") {
++      const query = new URLSearchParams({ redirect_uri: control.callback, state, scope: "read_write", response_type: "code", client_id: "ca_1" });
++      return Response.json({ url: control.destination + "/oauth/authorize?" + query }, {
++        headers: { "Set-Cookie": "stripe_connect_browser=" + browser + "; Path=/oauth/callback; HttpOnly; SameSite=Lax" },
++      });
++    }
++    if (path === "/oauth/callback") return new Response("private body", { status: control.cancel ? 403 : 200 });
++    return new Response(null, { status: control.conflict ? 409 : 204 });
++  };
++  const app = createOperator(config, fetcher);
++  const get = (path: string, cookie = session(), locale = "de") =>
++    app(new Request(origin + basePath + path, { headers: { cookie, "accept-language": locale } }));
++  const post = (body: string, from = origin, csrf = "session-1") =>
++    app(new Request(origin + basePath + stripePath, { method: "POST",
++      headers: { cookie: session(), origin: from }, body: new URLSearchParams("csrf=" + csrf + "&" + body) }));
++  return { app, calls, control, load, get, post, session, token, fetcher, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
++}
++
++for (const base of ["", "/operator"]) {
++  test("Stripe operator authorization, settings and revocation at " + (base || "/"), async () => {
++    const f = fixture(base);
++    try {
++      expect((await f.get(stripePath, "")).status).toBe(303);
++      expect((await f.post("action=connect", "https://other.example")).status).toBe(403);
++      expect((await f.post("action=connect", origin, "wrong")).status).toBe(403);
++      expect((await f.post("action=disconnect")).status).toBe(400);
++      expect((await f.post("action=settings&revision=bad")).status).toBe(400);
++      f.control.namedStaff = false;
++      expect((await f.get(stripePath)).status).toBe(403);
++      expect((await f.post("action=connect")).status).toBe(403);
++      expect(f.calls).toHaveLength(0);
++      f.control.namedStaff = true;
++      expect(await (await f.get("/plugins")).text()).toContain(`href="${base + stripePath}"`);
++      const html = await (await f.get(stripePath)).text();
++      expect(html).toContain("Stripe verbinden");
++      expect(html).toContain(`action="${base + stripePath}"`);
++      expect(html).toContain('name="checkout" value="on" checked');
++      expect(html).not.toContain(f.token);
++      expect(html).not.toContain("Bearer");
++      const save = await f.post("action=settings&revision=3&portal=on");
++      expect(save.headers.get("location")).toBe(base + stripePath + "?notice=saved");
++      expect(await f.calls.at(-1)!.json()).toEqual({ revision: 3, checkout_enabled: false, portal_enabled: true });
++      f.control.conflict = true;
++      expect((await f.post("action=settings&revision=3")).headers.get("location")).toBe(base + stripePath + "?notice=conflict");
++      f.control.connected = true;
++      f.control.conflict = false;
++      expect(await (await f.get(stripePath, f.session(), "en")).text()).toContain("Revoke access");
++      expect((await f.post("action=disconnect&confirm=revoke")).headers.get("location")).toBe(base + stripePath);
++      expect(f.calls.at(-1)!.url).toBe(plugin + "/billing/disconnect");
++      for (const call of f.calls) {
++        expect(call.redirect).toBe("error");
++        expect(call.headers.get("authorization")).toBe("Bearer " + f.token);
++        expect(call.headers.has("cookie")).toBeFalse();
++      }
++    } finally { f.cleanup(); }
++  });
++
++  test("Stripe callback is scoped to the same operator session at " + (base || "/"), async () => {
++    const f = fixture(base);
++    try {
++      const connect = await f.post("action=connect");
++      const cookie = connect.headers.get("set-cookie")!;
++      expect(cookie).toContain(`Path=${base + stripeCallback}; Secure; HttpOnly; SameSite=Lax`);
++      expect(cookie).not.toContain(browser);
++      const html = await connect.text();
++      expect(html).toContain("https://connect.stripe.com/oauth/authorize?");
++      expect(html).not.toContain(f.token);
++      const pair = "; " + cookie.split(";")[0]!;
++      const url = stripeCallback + "?code=ac_mock&state=" + state;
++      for (const [path, cookies] of [[url, f.session()], [url, f.session("other") + pair],
++        [url + "&state=extra", f.session() + pair], [url + "&error=denied", f.session() + pair]] as const) {
++        expect((await f.get(path, cookies)).headers.get("location")).toBe(base + stripePath + "?notice=failed");
++      }
++      expect(f.calls).toHaveLength(1);
++      const result = await f.get(url + "&ignored=sensitive", f.session() + pair);
++      expect(result.headers.get("location")).toBe(base + stripePath);
++      expect(result.headers.get("set-cookie")).toContain("Max-Age=0");
++      expect(result.headers.get("referrer-policy")).toBe("no-referrer");
++      expect(await result.text()).toBe("");
++      const callback = f.calls[1]!;
++      expect(callback.url).toBe(plugin + "/oauth/callback?state=" + state + "&code=ac_mock");
++      expect(callback.headers.get("cookie")).toBe("stripe_connect_browser=" + browser);
++      expect(callback.headers.has("authorization")).toBeFalse();
++      f.control.cancel = true;
++      const denied = await f.get(stripeCallback + "?error=access_denied&state=" + state, f.session() + pair);
++      expect(denied.headers.get("location")).toBe(base + stripePath + "?notice=failed");
++      f.control.callback = "https://other.example" + stripeCallback;
++      expect((await f.post("action=connect")).status).toBe(503);
++      f.control.callback = origin + base + stripeCallback;
++      f.control.destination = "https://connect.stripe.com.invalid";
++      expect((await f.post("action=connect")).status).toBe(503);
++    } finally { f.cleanup(); }
++  });
++}
++
++test("Stripe routes require explicit loopback configuration", async () => {
++  const f = fixture("");
++  try {
++    for (const url of ["https://example.com", "http://localhost", "http://127.0.0.1/path", "http://user@127.0.0.1"]) {
++      expect(() => f.load({ origin: url, tokenFile: "token" })).toThrow();
++    }
++    const root = createOperator(f.load(), f.fetcher);
++    expect((await root(new Request(origin + stripePath))).status).toBe(404);
++  } finally { f.cleanup(); }
++});
++
++const draft = { action: "product", attempt_key: "c".repeat(32), name: "  Test  ", amount: "12,99",
++  tax_code: "txcd_12345678", sale_mode: "direct", checkout_ui: "elements" };
++const submit = (values: Partial<typeof draft> = {}) => new URLSearchParams({ ...draft, ...values }).toString();
++
++test("Stripe catalog follows backend capability, connection and combination constraints", async () => {
++  const f = fixture("");
++  try {
++    expect(await (await f.get(stripePath)).text()).not.toContain('name="attempt_key"');
++    expect((await f.post(submit())).status).toBe(403);
++    expect(f.calls.every(r => r.url === plugin + "/billing/status")).toBeTrue();
++    f.control.catalog = true;
++    expect((await f.post(submit())).status).toBe(403);
++    f.control.connected = true;
++    const html = await (await f.get(stripePath)).text();
++    expect(html).toContain("&lt;Coffee&gt;");
++    expect(html).not.toContain("<Coffee>");
++    expect(html).not.toContain('value="managed_payments"');
++    expect(html).toContain("12,99");
++    expect((await f.post(submit({ sale_mode: "managed_payments", checkout_ui: "hosted" }))).status).toBe(422);
++    f.control.connect = false;
++    expect((await f.post(submit({ sale_mode: "managed_payments" }))).status).toBe(422);
++    for (const amount of ["0,49", "1000000", "1.999", "1e2", "1 000", "-10", "9,99.00"]) {
++      expect((await f.post(submit({ amount }))).status).toBe(400);
++    }
++    for (const invalid of [{ name: "a".repeat(101) }, { name: "a\tb" }, { name: "   " }, { tax_code: "txcd_123" },
++      { checkout_ui: "other" }, { sale_mode: "unspecified" }, { attempt_key: "x" }]) {
++      expect((await f.post(submit(invalid))).status).toBe(400);
++    }
++    expect((await f.post(submit() + "&amount=999")).status).toBe(400);
++    expect(f.calls.filter(r => r.method === "POST")).toHaveLength(0);
++    for (const [amount, cents] of [["0.50", 50], ["999999,99", 99999999], ["1.1", 110], ["120", 12000]] as const) {
++      expect((await f.post(submit({ amount }))).status).toBe(303);
++      expect(await f.calls.at(-1)!.json()).toEqual({ name: "Test", unit_amount: cents, attempt_key: draft.attempt_key,
++        tax_code: draft.tax_code, sale_mode: "direct", checkout_ui: "elements" });
++    }
++  } finally { f.cleanup(); }
++});
++
++test("Stripe product creation reports conflicts and preserves the same attempt across ambiguous responses", async () => {
++  const f = fixture("/operator");
++  try {
++    Object.assign(f.control, { catalog: true, connected: true });
++    for (const status of [409, 422, 503, 0]) {
++      f.control.productStatus = status;
++      const response = await f.post(submit());
++      expect(response.status).toBe(status || 503);
++      const html = await response.text();
++      expect(html).not.toContain("private diagnostic");
++      if (status === 409) expect(html).not.toContain("attempt_key");
++      else expect(html).toContain(`name="attempt_key" value="${draft.attempt_key}"`);
++      if (status === 503 || !status) expect(html).toContain("Retry this request");
++    }
++  } finally { f.cleanup(); }
++});
++
++test.each([
++  { locale: "de", create: "Produkt anlegen", retry: "Denselben Auftrag wiederholen", amount: "29,95", mode: "direct", ui: "elements" },
++  { locale: "en", create: "Create product", retry: "Retry this request", amount: "29.95", mode: "managed_payments", ui: "hosted" },
++])("mounted Stripe product dialog and retry in $locale", async ({ locale, create, retry, amount, mode, ui }) => {
++  const f = fixture("/operator");
++  Object.assign(f.control, { catalog: true, connected: true, connect: false, productStatus: 503 });
++  const browser = await chromium.launch();
++  try {
++    const page = await browser.newPage({ locale });
++    page.setDefaultTimeout(5000);
++    await page.route("**/*", async route => {
++      const req = route.request();
++      if (new URL(req.url()).origin !== origin) return route.abort();
++      const res = await f.app(new Request(req.url(), { method: req.method(), body: req.postData(),
++        headers: { ...req.headers(), cookie: f.session(), "accept-language": locale } }));
++      if (res.status === 303) {
++        expect(res.headers.get("location")).toBe("/operator" + stripePath + "?notice=created#products");
++        return route.fulfill({ status: 204 });
++      }
++      await route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) });
++    });
++    await page.goto(origin + "/operator" + stripePath);
++    await page.getByRole("button", { name: create }).click();
++    const dialog = page.getByRole("dialog");
++    await dialog.locator('[name="name"]').fill("Team & Pro");
++    await dialog.locator('[name="amount"]').fill(amount);
++    await dialog.locator('[name="tax_code"]').fill(draft.tax_code);
++    await dialog.locator('[name="sale_mode"]').selectOption(mode);
++    await dialog.locator('[name="checkout_ui"]').selectOption(ui);
++    const attempt = await dialog.locator('[name="attempt_key"]').inputValue();
++    expect(attempt).toMatch(/^[a-f0-9]{32}$/);
++    await dialog.getByRole("button", { name: create }).click();
++    f.control.productStatus = 200;
++    const submitted = page.waitForResponse(r => r.request().method() === "POST");
++    await page.getByRole("button", { name: retry }).click();
++    expect((await submitted).status()).toBe(204);
++    const writes = f.calls.filter(r => r.method === "POST");
++    expect(writes).toHaveLength(2);
++    for (const req of writes) {
++      expect(req.url).toBe(plugin + "/billing/products");
++      expect(await req.json()).toEqual({ name: "Team & Pro", unit_amount: 2995, attempt_key: attempt, tax_code: draft.tax_code,
++        sale_mode: mode, checkout_ui: ui });
++    }
++  } finally { await browser.close(); f.cleanup(); }
++}, 15000);
++
++test("Stripe defaults to English and honors German preferences on the same operator", async () => {
++  const f = fixture("/operator");
++  try {
++    Object.assign(f.control, { catalog: true, connected: true });
++    for (const [cookie, ranges, lang, label] of [
++      ["", "", "en", "Create product"],
++      ["", "es-MX,fr", "en", "Create product"],
++      ["", "de-AT", "de", "Produkt anlegen"],
++      ["de", "en", "de", "Produkt anlegen"],
++      ["en", "de", "en", "Create product"],
++    ]) {
++      const response = await f.app(new Request(origin + "/operator" + stripePath, {
++        headers: { cookie: f.session() + "; spitzli-locale=" + cookie, "accept-language": ranges ?? "" }
++      }));
++      const html = await response.text();
++      expect(html).toContain('<html lang="' + lang + '"');
++      expect(html).toContain(label!);
++      expect(html).toContain("&lt;Coffee&gt;");
++    }
++  } finally { f.cleanup(); }
++});
++
++test("Stripe configuration is revision-bound, confirmed, localized and limited to the public schema", async () => {
++  const f = fixture("/operator");
++  try {
++    f.control.configuration = true;
++    const html = await (await f.get(stripePath)).text();
++    expect(html).toContain("Konfiguration als JSON");
++    expect(html).toContain("cus_customer");
++    expect(html).not.toContain(f.token);
++    expect(await (await f.get(stripePath, f.session(), "en")).text()).toContain("Save configuration");
++    const save = (next: object, confirm="configuration", revision="3") => f.post(new URLSearchParams({
++      action:"configuration", revision, confirm, configuration:JSON.stringify(next),
++    }).toString());
++    const next = {...sampleConfiguration, customers:{"10002":"cus_other"}};
++    expect((await save(next,"")).status).toBe(400);
++    expect((await save(next,"configuration","2")).status).toBe(409);
++    for (const data of [{...next, api_key_file:"/invalid"}, {...next, credentials:"unknown"},
++      {...next, portal_return_url:"https://billing.stripe.com/p/session/private"},
++      {...next, connect:{...next.connect,client_secret:"sk_test_never_display"}}]) {
++      const bad = await save(data);
++      expect(bad.status).toBe(422);
++      expect(await bad.text()).not.toContain("sk_test_never_display");
++    }
++    expect(f.calls.filter(r=>r.method==="PUT")).toHaveLength(0);
++    const ok=await save(next);
++    expect(ok.status).toBe(303);
++    expect(ok.headers.get("location")).toBe("/operator"+stripePath);
++    expect(f.calls.at(-1)!.method).toBe("PUT");
++    expect(await f.calls.at(-1)!.json()).toEqual(next);
++    f.control.conflict=true;
++    const conflict = await save(next);
++    expect(conflict.status).toBe(409);
++    expect(await conflict.text()).not.toContain("sk_test_never_display");
++    f.control.unexpected=true;
++    const hidden=await (await f.get(stripePath)).text();
++    expect(hidden).not.toContain("sk_test_never_display");
++    expect(hidden).not.toContain('name="configuration"');
++  } finally { f.cleanup(); }
++});
+diff --git a/apps/operator/stripe.ts b/apps/operator/stripe.ts
+new file mode 100644
+index 00000000..de2fde10
+--- /dev/null
++++ b/apps/operator/stripe.ts
+@@ -0,0 +1,138 @@
++import { configurationPanel, replaceConfiguration } from "./stripe-configuration.js";
++import { gettext } from "./stripe-gettext.js";
++import { clearCookie, now, openCookie, sameSecret, sealCookie, type ConsoleConfig, type Fetch } from "../console/auth.js";
++import { formatNumber } from "../console/i18n.js";
++import { confirmation, escaping as e, fail, go, page } from "../console/view.js";
++import { catalog, createProduct } from "./stripe-products.js";
++import { tokenFile } from "./update-controller.js";
++
++export const stripePath = "/plugins/stripe/connect";
++export const stripeCallback = stripePath + "/oauth/callback";
++const cookie = "stripe_connect_browser";
++const parent = () => ({ parent: { href: "/plugins", label: gettext("Back to plugins") } });
++type Session = { accessToken: string; csrf: string };
++type Pending = { browser: string; state: string; csrf: string; expires: number };
++type Status = {
++  credential_sets?: unknown; catalog_enabled?: boolean; environment: string; account: string; connect: boolean; authorized: boolean;
++  offers: unknown[]; customer_count: number;
++  settings: { checkout_enabled: boolean; portal_enabled: boolean; revision: number };
++};
++
++function render(data: Status, csrf: string, notice: string | null, products: string) {
++  const settings = data.settings;
++  if (data.environment !== "test" || typeof data.account !== "string" || !/^acct_[a-zA-Z0-9]+$/.test(data.account)
++    || typeof data.connect !== "boolean" || typeof data.authorized !== "boolean" || !Array.isArray(data.offers)
++    || !Number.isSafeInteger(data.customer_count) || data.customer_count < 0
++    || typeof settings.checkout_enabled !== "boolean" || typeof settings.portal_enabled !== "boolean"
++    || !Number.isSafeInteger(settings.revision) || settings.revision < 0) throw new Error("Invalid Stripe status");
++  const form = (action: string, label: string, fields = "") =>
++    `<form method="post" action="${stripePath}"><input type="hidden" name="csrf" value="${e(csrf)}">
++      ${fields}<button type="submit" name="action" value="${action}">${e(label)}</button></form>`;
++  const current = !data.connect ? gettext("Direct API key") : data.authorized ? gettext("Connected") : gettext("Disconnected");
++  const action = !data.connect ? "" : data.authorized
++    ? confirmation(gettext("Disconnect"), gettext("Stripe Connect will revoke access to this test account. Checkout and the customer portal will become unavailable."), form("disconnect", gettext("Revoke access"),
++      '<input type="hidden" name="confirm" value="revoke">'))
++    : form("connect", gettext("Connect Stripe"));
++  const message = notice === "conflict" ? gettext("Configuration has changed. Check the current values before saving.") : notice === "failed" ? gettext("Stripe could not confirm the change. Check the connection status and try again.") : "";
++  return page(gettext("Stripe sandbox"), `
++    ${message ? `<p role="alert">${message}</p>` : ""}
++    <section><p>${gettext("These settings apply to the entire installation. All payments use test mode.")}</p><dl>
++      <dt>${gettext("Stripe account")}</dt><dd><code>${e(data.account)}</code></dd>
++      <dt>Stripe Connect</dt><dd>${current}</dd>
++      <dt>${gettext("Offer revisions")}</dt><dd>${formatNumber(data.offers.length)}</dd>
++      <dt>${gettext("Mapped customers")}</dt><dd>${formatNumber(data.customer_count)}</dd>
++    </dl>${action}</section>
++    <section><h2>${gettext("Plugin settings")}</h2>
++      ${notice === "saved" ? `<p role="status">${gettext("Stripe settings saved.")}</p>` : ""}
++      ${form("settings", gettext("Save settings"), `
++        <input type="hidden" name="revision" value="${settings.revision}">
++        <label><input type="checkbox" name="checkout" value="on"${settings.checkout_enabled ? " checked" : ""}>${gettext("Enable Checkout")}</label>
++        <label><input type="checkbox" name="portal" value="on"${settings.portal_enabled ? " checked" : ""}>${gettext("Enable customer portal")}</label>`)}
++    </section>${products}`, 200, parent());
++}
++
++export async function stripePanel(config: ConsoleConfig, fetcher: Fetch, request: Request, session: Session, form?: FormData) {
++  const plugin = config.stripePlugin;
++  if (!plugin) return fail(404);
++  // A sealed browser session alone does not establish current operator permissions.
++  const verified = await fetcher(config.coreOrigin + "/v1/operator/saas", {
++    headers: { authorization: `Bearer ${session.accessToken}` }, redirect: "error", signal: AbortSignal.timeout(6000),
++  });
++  if (!verified.ok || (await verified.json() as { namedStaff: boolean }).namedStaff !== true) return fail(403);
++  const local = new URL(request.url);
++  const callback = (config.basePath ?? "") + stripeCallback;
++  const clear = clearCookie(cookie, callback);
++  const options = () => ({ redirect: "error" as const, signal: AbortSignal.timeout(15_000) });
++  try {
++    if (local.pathname === stripeCallback) {
++      // Only a callback for this operator session can consume the plugin's pending state.
++      const pending = openCookie<Pending>(config, request, cookie);
++      const params = local.searchParams;
++      const code = params.get("code"), error = params.get("error");
++      if (!pending || !sameSecret(pending.csrf, session.csrf) || !sameSecret(pending.state, params.get("state") ?? "")
++        || ["state", "code", "error"].some(k => params.getAll(k).length > 1)
++        || (code === null) === (error === null) || local.search.length > 4096) return go(stripePath + "?notice=failed");
++      const query = new URLSearchParams({ state: pending.state, ...(code !== null ? { code } : { error: error! }) });
++      const response = await fetcher(plugin.origin + "/oauth/callback?" + query, {
++        ...options(), headers: { cookie: cookie + "=" + pending.browser },
++      });
++      return go(response.ok && code ? stripePath : stripePath + "?notice=failed", clear);
++    }
++    const token = await tokenFile(plugin.tokenFile);
++    const call = (path: string, body?: object) => fetcher(plugin.origin + "/billing/" + path, {
++      ...options(), method: path === "configuration" && body ? "PUT" :
++        !body && ["status","products","configuration","describe"].includes(path) ? "GET" : "POST",
++      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
++      ...(body ? { body: JSON.stringify(body) } : {}),
++    });
++    if (!form) {
++      const response = await call("status");
++      if (!response.ok) throw new Error("Missing Stripe status");
++      const data = await response.json() as Status, notice = local.searchParams.get("notice");
++      const products = await catalog(call, data, stripePath, session.csrf, notice);
++      const configuration = await configurationPanel(call, data.credential_sets, stripePath, session.csrf);
++      return render(data, session.csrf, notice, products + configuration);
++    }
++    if (form.getAll("action").length !== 1) return fail(400);
++    switch (form.get("action")) {
++      case "configuration": return await replaceConfiguration(call, form, stripePath);
++      case "product": return await createProduct(call, stripePath, session.csrf, form);
++      case "settings": {
++        const revision = form.get("revision");
++        if (typeof revision !== "string" || !/^(0|[1-9][0-9]*)$/.test(revision) || !Number.isSafeInteger(Number(revision))
++          || form.getAll("revision").length !== 1 || ["checkout", "portal"].some(k =>
++            form.getAll(k).length > 1 || (form.has(k) && form.get(k) !== "on"))) return fail(400);
++        const result = await call("settings", {
++          revision: Number(revision), checkout_enabled: form.has("checkout"), portal_enabled: form.has("portal"),
++        });
++        return go(stripePath + "?notice=" + (result.status === 204 ? "saved" : result.status === 409 ? "conflict" : "failed"));
++      }
++      case "disconnect": {
++        if (form.get("confirm") !== "revoke") return fail(400);
++        return go((await call("disconnect")).status === 204 ? stripePath : stripePath + "?notice=failed", clear);
++      }
++      case "connect": {
++        const response = await call("connect");
++        if (!response.ok) return go(stripePath + "?notice=failed");
++        const destination = new URL((await response.json() as { url: string }).url);
++        const cookies = response.headers.getSetCookie();
++        const browser = cookies.length === 1 && /^stripe_connect_browser=([a-f0-9]{64});/.exec(cookies[0]!)?.[1];
++        const state = destination.searchParams.get("state");
++        if (!browser || !state || !/^[a-f0-9]{64}$/.test(state)
++          || destination.origin !== "https://connect.stripe.com" || destination.pathname !== "/oauth/authorize"
++          || destination.username || destination.password || destination.hash
++          || destination.searchParams.getAll("redirect_uri").length !== 1
++          || destination.searchParams.get("redirect_uri") !== config.origin + callback) return fail(503);
++        // Keep form-action 'self'. The cross-origin navigation is a link, never a form redirect.
++        const next = page(gettext("Connect Stripe"), `<section><p>${gettext("Approve read and write access at Stripe within ten minutes.")}</p>
++          <a rel="noreferrer" href="${e(destination.href)}">${gettext("Continue to Stripe")}</a></section>`, 200, parent());
++        next.headers.set("set-cookie", sealCookie(config, cookie, { browser, state, csrf: session.csrf }, now() + 600, callback));
++        return next;
++      }
++      default: return fail(400);
++    }
++  } catch {
++    if (local.pathname === stripeCallback) return go(stripePath + "?notice=failed", clear);
++    return page(gettext("Stripe sandbox"), `<p role="alert">${gettext("The Stripe plugin is unavailable.")}</p>`, 503, parent());
++  }
++}
+diff --git a/apps/operator/update-controller.ts b/apps/operator/update-controller.ts
+index f197e2f3..2b4e9e8c 100644
+--- a/apps/operator/update-controller.ts
++++ b/apps/operator/update-controller.ts
+@@ -14,13 +14,13 @@ function loopback(value: string) {
+   return url.origin;
+ }
+ 
+-async function tokenFile(path: string) {
++export async function tokenFile(path: string) {
+   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+   try {
+     const info = await handle.stat();
+-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 66) throw new Error('Invalid update controller token file');
++    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 66) throw new Error('Invalid operator service token file');
+     const token = (await handle.readFile('utf8')).trimEnd();
+-    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid update controller token');
++    if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Invalid operator service token');
+     return token;
+   } finally { await handle.close(); }
+ }

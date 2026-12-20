@@ -11,7 +11,17 @@ unsafe_code = "forbid"
 
 [dependencies]
 anyhow = "1"
-axum = "0.8.9"
+schemars = { version = "1.2", features = ["url2"] }
+rmcp = {version="3.9", default-features=false, features=["server","transport-streamable-http-server"]}
+tokio-rustls = {version="0.26",default-features=false,features=["ring","tls12"]}
+tower = {version="0.5",features=["util"]}
+reqwest = {version = "0.12.28", default-features=false, features=["rustls-tls","json"]}
+getrandom = "0.4"
+subtle = "2"
+axum = {version="0.8.9",features=["http2","ws"]}
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+prost = "0.14.6"
 deadpool-postgres = "0.14.2"
 hex = "0.4"
 hmac = "0.12"
@@ -21,9 +31,12 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10.9"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }
-tokio-postgres = "0.7.18"
+tokio-postgres = {version = "0.7.18", features=["with-serde_json-1"]}
 tracing = "0.1"
 tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
 yaml_serde = "0.10"
 zeroize = "1"
+
+[build-dependencies]
+tonic-prost-build = "0.14.9"

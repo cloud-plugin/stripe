@@ -1,25 +1,36 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{Environment, stripe_id, valid_account_id};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SaleMode {
     Direct,
     ManagedPayments,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum BuyerKind {
     Consumer,
     Business,
 }
 
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq,
+)]
+pub enum UiMode {
+    #[default]
+    #[serde(rename = "hosted", alias = "hosted_page")]
+    HostedPage,
+    #[serde(rename = "elements", alias = "custom")]
+    Elements,
+}
+
 /// Resolve this mapping from an approved Core offer revision. No field comes
 /// from the public Checkout request.
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer {
     pub id: String,
@@ -27,9 +38,15 @@ pub struct Offer {
     pub environment: Environment,
     pub stripe_account: String,
     pub stripe_price: String,
+    pub stripe_product: String,
+    /// Monthly unit price in the smallest currency unit, including tax.
+    pub unit_amount: u64,
+    pub tax_code: String,
     /// Expected currency to verify against Stripe before sending a request.
     pub currency: String,
     pub sale_mode: SaleMode,
+    #[serde(default)]
+    pub ui_mode: UiMode,
     pub buyer_kinds: Vec<BuyerKind>,
     pub invoice_countries: Vec<String>,
     pub success_url: Url,
@@ -73,9 +90,13 @@ pub enum CheckoutError {
 impl Offer {
     pub fn prepare(&self, intent: CheckoutIntent<'_>) -> Result<PreparedCheckout, CheckoutError> {
         if self.id.is_empty()
+            || (self.ui_mode == UiMode::Elements && self.sale_mode == SaleMode::ManagedPayments)
             || self.revision == 0
             || !valid_account_id(&self.stripe_account)
             || !stripe_id(&self.stripe_price, "price_")
+            || !stripe_id(&self.stripe_product, "prod_")
+            || self.unit_amount == 0
+            || !stripe_id(&self.tax_code, "txcd_")
             || self.currency.len() != 3
             || !self.currency.bytes().all(|byte| byte.is_ascii_lowercase())
             || self.buyer_kinds.is_empty()
@@ -109,20 +130,30 @@ impl Offer {
         if self.environment == Environment::Live {
             return Err(CheckoutError::LiveUnavailable);
         }
-        let fields = vec![
+        let mut fields = vec![
             ("mode", "subscription".into()),
+            ("currency", self.currency.clone()),
             ("line_items[0][price]", self.stripe_price.clone()),
             ("line_items[0][quantity]", "1".into()),
             ("customer", intent.stripe_customer.into()),
             ("client_reference_id", intent.attempt_key.into()),
             ("billing_address_collection", "required".into()),
-            ("success_url", self.success_url.to_string()),
-            ("cancel_url", self.cancel_url.to_string()),
-            (
-                "managed_payments[enabled]",
-                (self.sale_mode == SaleMode::ManagedPayments).to_string(),
-            ),
         ];
+        match self.ui_mode {
+            // Preserve the exact form for previously persisted hosted attempts.
+            UiMode::HostedPage => fields.extend([
+                ("success_url", self.success_url.to_string()),
+                ("cancel_url", self.cancel_url.to_string()),
+                (
+                    "managed_payments[enabled]",
+                    (self.sale_mode == SaleMode::ManagedPayments).to_string(),
+                ),
+            ]),
+            UiMode::Elements => fields.extend([
+                ("ui_mode", "elements".into()),
+                ("return_url", self.success_url.to_string()),
+            ]),
+        }
         Ok(PreparedCheckout {
             environment: self.environment,
             stripe_account: self.stripe_account.clone(),
@@ -136,14 +167,14 @@ fn country(value: &str) -> bool {
     value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
-fn attempt_key(value: &str) -> bool {
+pub(crate) fn attempt_key(value: &str) -> bool {
     (16..=128).contains(&value.len())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn return_url(value: &Url) -> bool {
+pub(crate) fn return_url(value: &Url) -> bool {
     value.scheme() == "https"
         && value.host().is_some()
         && value.username().is_empty()
@@ -163,8 +194,12 @@ mod tests {
             environment: Environment::Test,
             stripe_account: "acct_fixture".into(),
             stripe_price: "price_monthly".into(),
+            stripe_product: "prod_fixture".into(),
+            unit_amount: 900,
+            tax_code: "txcd_10701100".into(),
             currency: "eur".into(),
             sale_mode: SaleMode::ManagedPayments,
+            ui_mode: UiMode::HostedPage,
             buyer_kinds: vec![BuyerKind::Consumer],
             invoice_countries: vec!["DE".into()],
             success_url: Url::parse("https://console.example.test/billing/done").unwrap(),

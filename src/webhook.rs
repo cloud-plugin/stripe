@@ -76,6 +76,29 @@ pub fn verify(
     environment: Environment,
     account: &str,
 ) -> Result<Option<Event>, Error> {
+    verify_delivery(secret, header, body, now, environment, account, false)
+}
+
+pub fn verify_connected(
+    secret: &[u8],
+    header: &str,
+    body: &[u8],
+    now: u64,
+    environment: Environment,
+    account: &str,
+) -> Result<Option<Event>, Error> {
+    verify_delivery(secret, header, body, now, environment, account, true)
+}
+
+fn verify_delivery(
+    secret: &[u8],
+    header: &str,
+    body: &[u8],
+    now: u64,
+    environment: Environment,
+    account: &str,
+    connected: bool,
+) -> Result<Option<Event>, Error> {
     if body.len() > MAX_BODY {
         return Err(Error::Event);
     }
@@ -84,7 +107,8 @@ pub fn verify(
     if envelope.object != "event" || !stripe_id(envelope.id, "evt_") {
         return Err(Error::Event);
     }
-    if !valid_account_id(account)
+    if (connected && envelope.account != Some(account))
+        || !valid_account_id(account)
         || envelope.livemode != environment.livemode()
         || envelope.account.is_some_and(|id| id != account)
         || envelope.context.is_some_and(|id| id != account)

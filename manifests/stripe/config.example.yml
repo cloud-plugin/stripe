@@ -1,0 +1,52 @@
+listen: 127.0.0.1:8790
+environment: test
+stripe_account: acct_SANDBOX
+webhook_secret_file: /run/secrets/stripe/webhook
+billing:
+  api_key_file: /run/secrets/stripe/api_key
+  operator_token_file: /run/secrets/stripe/operator
+  # Omit connect for direct authentication with the operator's own sandbox key.
+  connect:
+    client_id: ca_SANDBOX
+    redirect_uri: https://operator.example.org/plugins/stripe/connect/oauth/callback
+  portal_return_url: https://console.example.org/account
+  # portal_configuration: bpc_SANDBOX
+  catalog:
+    success_url: https://console.example.org/account/success
+    cancel_url: https://console.example.org/account
+    invoice_countries: [DE]
+    buyer_kinds: [consumer]
+  customers:
+    "10001": cus_SANDBOX
+  offers:
+    - id: hosting
+      revision: 1
+      stripe_account: acct_SANDBOX
+      environment: test
+      stripe_price: price_SANDBOX
+      stripe_product: prod_SANDBOX
+      unit_amount: 900
+      currency: eur
+      tax_code: txcd_10701100
+      sale_mode: direct
+      buyer_kinds: [consumer]
+      invoice_countries: [DE]
+      success_url: https://console.example.org/account/success
+      cancel_url: https://console.example.org/account
+# Optional second loopback listener for HTTPS, HTTP/2 and WSS.
+# tls:
+#   listen: 127.0.0.1:8791
+#   certificate_file: /run/secrets/stripe/server-chain.pem
+#   private_key_file: /run/secrets/stripe/server-key.pem
+# Optional, top-level additional credentials. Each entry must have a separate
+# webhook secret, and is scoped to exactly one test account and connection mode.
+# Select a mounted entry through PUT /billing/configuration, never by file path.
+# credential_sets:
+#   second:
+#     account: acct_SECOND
+#     connected: false
+#     api_key_file: /run/secrets/stripe/second/api_key
+#     webhook_secret_file: /run/secrets/stripe/second/webhook
+# When the Billing plugin owns subscriptions, share this distinct mounted
+# service token only with its payment provider binding. Never with the UI.
+# billing_service_token_file: /run/secrets/stripe/billing-service
