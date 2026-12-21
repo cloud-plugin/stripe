@@ -166,6 +166,7 @@ async fn sandbox_roundtrip() {
         lifecycle: Default::default(),
     };
     let backend = Arc::new(Installation {
+        bootstrap: None,
         active: tokio::sync::RwLock::new(backend),
         profiles: BTreeMap::from([("default".into(), credentials)]),
         token: Zeroizing::new(token.as_bytes().to_vec()),

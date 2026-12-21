@@ -1,3 +1,4 @@
+mod live;
 mod tls;
 
 use std::{
@@ -136,13 +137,7 @@ async fn main() -> anyhow::Result<()> {
         secret,
         billing: active,
     });
-    let router = Router::new()
-        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
-        .route("/readyz", get(ready))
-        .route("/webhooks/stripe", post(receive))
-        .layer(DefaultBodyLimit::max(webhook::MAX_BODY))
-        .with_state(app)
-        .merge(billing);
+    let router = configured_routes(app, billing);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let secure = match config.tls {
         Some(config) => Some(tls::Listener::bind(config).await?),
@@ -166,6 +161,16 @@ async fn main() -> anyhow::Result<()> {
             .await?;
     }
     Ok(())
+}
+
+fn configured_routes(app: Arc<App>, billing: Router) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/readyz", get(ready))
+        .route("/webhooks/stripe", post(receive))
+        .layer(DefaultBodyLimit::max(webhook::MAX_BODY))
+        .with_state(app)
+        .merge(billing)
 }
 
 async fn ready(State(app): State<Arc<App>>) -> StatusCode {
@@ -286,10 +291,8 @@ async fn shutdown() {
     }
 }
 
-/// Provide a truthful connection state before a sandbox profile is provisioned.
-/// No provider, payment, webhook or database endpoint is active in this mode.
+/// No Stripe account, payment or webhook endpoints until explicitly configured.
 async fn setup_only() -> anyhow::Result<()> {
-    use subtle::ConstantTimeEq;
     let address: SocketAddr = std::env::var("STRIPE_SETUP_LISTEN")?.parse()?;
     ensure!(address.ip().is_loopback(), "Stripe setup requires loopback");
     let key = read_secret(
@@ -303,16 +306,12 @@ async fn setup_only() -> anyhow::Result<()> {
         key.len() == 64 && key.iter().all(u8::is_ascii_hexdigit),
         "invalid operator credential"
     );
-    let router=Router::new().route("/healthz",get(||async{StatusCode::NO_CONTENT}))
-        .route("/billing/status",get(move |headers:HeaderMap|async move{
-            let value=headers.get("authorization").and_then(|v|v.as_bytes().strip_prefix(b"Bearer "));
-            if headers.get_all("authorization").iter().count()!=1 || !value.is_some_and(|v|bool::from(v.ct_eq(&key))){
-                return Err(StatusCode::UNAUTHORIZED)
-            }
-            Ok(([("cache-control","no-store")],axum::Json(serde_json::json!({"environment":"test","configured":false,"authorized":false}))))
-        }));
+    let router = match std::env::var_os("SPITZLI_STRIPE_LIVE") {
+        Some(path) => live::router(path.into(), key)?,
+        None => live::disabled(key, None),
+    };
     let socket = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(address=%socket.local_addr()?,"Stripe setup only");
+    tracing::info!(address=%socket.local_addr()?,"Stripe setup listener");
     axum::serve(socket, router)
         .with_graceful_shutdown(shutdown())
         .await?;

@@ -28,7 +28,7 @@ plugin has no customer UI, public billing API or tenant credential entry.
 3. Mount the dedicated webhook signing secret, test API key and a separate
    operator token as private regular files. Use 32 random bytes encoded as
    64 lowercase hex characters for the token. The operator reads its copy
-   from an owner-only file. Never pass a Stripe key to the operator browser.
+   from an owner-only file. Never return a stored Stripe key to the operator browser.
 4. Configure the approved products, test customers and HTTPS return URLs.
    Billing account IDs are strings. An empty customer map and empty offers
    list allow setup before a catalog exists. Monthly licensed prices must
@@ -70,6 +70,80 @@ tokens are discarded. Requests use the platform key and Stripe-Account.
 The panel shows the last local grant. A remote revocation can make that
 status stale. Verify the grant in Stripe after ambiguous errors or consent
 to an unintended account. Disconnect revokes the Standard account's grant.
+
+## Optional operator-managed sandbox
+
+The `--setup-only` command starts on the loopback socket from
+`STRIPE_SETUP_LISTEN` and uses `STRIPE_SETUP_OPERATOR_FILE` for staff access.
+Without an explicit `SPITZLI_STRIPE_LIVE` file the command keeps its
+credential-free setup behavior. With that variable set, the provider reads a
+private JSON document at the absolute path on every request except the
+liveness endpoint. Mount the directory read-only in the provider and update
+the file by atomic rename from the trusted operator. Use a private memory
+volume, regular files owned by the process user and mode 0600. The operator
+is responsible for encrypted durable storage, serialization of writers,
+revision checks, auditing and authenticated access to the settings form.
+
+Use a separate local database initialized with the four migrations and grants
+above. Supply its loopback DSN through `SPITZLI_STRIPE_INBOX_DSN`. Set
+`SPITZLI_STRIPE_SERVICE_TOKEN_FILE` for the Billing channel alone. It must
+contain a different random 64-character lowercase hex token. Omitting it
+reserves this channel with a random internal token, so the operator does not
+gain checkout, portal or reconciliation privileges.
+
+Start with a disabled document:
+
+```json
+{"revision":0,"configured":false}
+```
+
+With a saved test profile, the trusted operator writes the following shape.
+All values below are placeholders. Keep the actual file out of Git and logs.
+
+```json
+{
+  "revision": 1,
+  "configured": true,
+  "account": "acct_SANDBOX",
+  "api_key": "rk_test_REPLACE",
+  "webhook_secret": "whsec_REPLACE",
+  "portal_return_url": "https://console.example.eu/account",
+  "connect": null
+}
+```
+
+Only `sk_test_` and `rk_test_` keys are accepted. For Connect set `connect` to
+an object with `client_id` and `redirect_uri`. The callback must be on the
+same HTTPS origin as the return URL and end in
+`/plugins/stripe/connect/oauth/callback`. The file cannot select a Stripe API
+server or change the listener, channel credentials, database or environment.
+
+An authenticated GET to `/billing/status` loads a new document and returns
+`configured` and `bootstrap_revision`. Check the expected revision before
+reporting success. This acknowledgement verifies the local installation and
+database. The operator must verify key ownership and webhook delivery
+against the intended Stripe sandbox separately. The
+first valid profile seeds the policy with empty offers and customers, no
+product catalog, and checkout and portal disabled. Configure approved catalog
+and customer details through the existing private configuration API, then
+enable only the intended actions. After initialization, the stored database
+policy takes precedence over bootstrap URLs. The original account and
+Direct/Connect mode are bound to that installation. Rotation preserves
+existing policy and invalidates pending OAuth state.
+
+Each change needs a higher integer revision. Missing, malformed or insecure
+files, invalid credentials and failed initialization return 503 and prevent
+dispatch through a prior snapshot. Publish the last known good document at
+a higher revision to recover. To disable, publish the disabled shape with an
+increased revision. Existing subscriptions and remote grants remain in
+Stripe. In-flight requests can complete, but subsequent WS messages require
+the current document. `/healthz` checks liveness in all modes. `/readyz`
+checks inbox access only after activation. Keep all routes private except the
+signed webhook route as described above.
+
+After `cargo build --locked`, run `python3 tests/live_setup.py` with Docker
+and Python websockets installed. It exercises both modes against disposable
+PostgreSQL instances without contacting Stripe.
 
 ## Runtime configuration
 
@@ -343,7 +417,8 @@ operator identity.
 For a deployment awaiting credentials, start spitzli-stripe-provider with
 the sole argument --setup-only. Set STRIPE_SETUP_LISTEN to a loopback
 socket and STRIPE_SETUP_OPERATOR_FILE to the owner-only file containing
-the operator token. The process exposes a health probe and an authenticated
-connection status only. It accepts no webhooks or payments and makes no
+the operator token. With SPITZLI_STRIPE_LIVE unset, the process exposes a
+health probe and an authenticated connection status only. It accepts no webhooks or payments and makes no
 Stripe requests. Provision the sandbox database and approved credentials
-before replacing that argument with the actual configuration file.
+before replacing that argument with the actual configuration file or enabling
+the [operator-managed sandbox](#optional-operator-managed-sandbox).

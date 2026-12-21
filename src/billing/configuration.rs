@@ -39,6 +39,7 @@ impl Config {
     }
 }
 pub struct Installation {
+    pub(super) bootstrap: Option<super::Bootstrap>,
     pub(super) active: RwLock<Backend>,
     pub(super) token: Zeroizing<Vec<u8>>,
     pub(super) profiles: BTreeMap<String, Credentials>,
@@ -95,6 +96,7 @@ impl Installation {
         inbox: Inbox,
         profiles: BTreeMap<String, Credentials>,
         token: Zeroizing<Vec<u8>>,
+        bootstrap: Option<super::Bootstrap>,
     ) -> anyhow::Result<Shared> {
         ensure!(
             token.len() == 64
@@ -138,6 +140,7 @@ impl Installation {
         );
         let backend = stored.build(inbox, &profiles)?;
         Ok(Arc::new(Self {
+            bootstrap,
             active: RwLock::new(backend),
             profiles,
             token,

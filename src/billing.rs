@@ -56,7 +56,7 @@ pub(crate) struct Parameters {
 #[serde(deny_unknown_fields)]
 pub struct Connect {
     client_id: String,
-    redirect_uri: Url,
+    pub redirect_uri: Url,
 }
 pub(crate) struct Backend {
     config: Parameters,
@@ -198,8 +198,41 @@ pub async fn router(
     token: Zeroizing<Vec<u8>>,
     service: Option<Zeroizing<Vec<u8>>>,
 ) -> anyhow::Result<(Router, Shared)> {
-    let installation = Installation::open(config.params, account, inbox, profiles, token).await?;
+    let installation =
+        Installation::open(config.params, account, inbox, profiles, token, None).await?;
     let routes = serve_backend(installation.clone(), service).await?;
+    Ok((routes, installation))
+}
+
+/// A runtime-selected sandbox profile. Reopening retains the database's
+/// non-secret configuration and its original account and connection mode.
+pub struct Bootstrap {
+    pub revision: u64,
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub async fn sandbox_router(
+    bootstrap: Bootstrap,
+    credentials: Credentials,
+    connect: Option<Connect>,
+    portal_return_url: Url,
+    inbox: Inbox,
+    token: Zeroizing<Vec<u8>>,
+    service: Zeroizing<Vec<u8>>,
+) -> anyhow::Result<(Router, Shared)> {
+    let params = Parameters {
+        connect,
+        portal_return_url,
+        customers: BTreeMap::new(),
+        offers: Vec::new(),
+        catalog: None,
+        portal_configuration: None,
+    };
+    let account = credentials.account.clone();
+    let profiles = BTreeMap::from([("default".into(), credentials)]);
+    let installation =
+        Installation::open(params, account, inbox, profiles, token, Some(bootstrap)).await?;
+    let routes = serve_backend(installation.clone(), Some(service)).await?;
     Ok((routes, installation))
 }
 
@@ -336,6 +369,7 @@ async fn status(
     State(b): State<Shared>,
     Extension(access): Extension<Access>,
 ) -> Result<Json<Value>, Status> {
+    let revision = b.bootstrap.as_ref().map(|b| b.revision);
     let credentials = b
         .profiles
         .iter()
@@ -357,7 +391,7 @@ async fn status(
             })
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({
+    let mut result = json!({
         "settings": b.settings().await?,
         "environment": "test",
         "billing_managed": access!=Access::Standalone,
@@ -368,7 +402,12 @@ async fn status(
         "authorized": b.connected().await?,
         "offers": offers,
         "customer_count": b.config.customers.len()
-    })))
+    });
+    if let Some(revision) = revision {
+        result["configured"] = json!(true);
+        result["bootstrap_revision"] = json!(revision);
+    }
+    Ok(Json(result))
 }
 async fn start(State(b): State<Shared>) -> Result<Response, Status> {
     let b = b.active.read().await;
@@ -804,6 +843,14 @@ pub(crate) async fn dispatch(
     method: &str,
     input: Value,
 ) -> Result<Value, Status> {
+    // Upgraded WebSockets and long-lived transports can outlast their HTTP
+    // request. Never dispatch another action through a superseded credential set.
+    if b.bootstrap
+        .as_ref()
+        .is_some_and(|binding| !(binding.current)())
+    {
+        return Err(DOWN);
+    }
     if !access.allows(method) {
         return Err(Status::FORBIDDEN);
     }
