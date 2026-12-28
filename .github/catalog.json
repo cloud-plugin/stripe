@@ -1,0 +1,8 @@
+{
+  "name": "stripe",
+  "kind": "greenfield-provider",
+  "description": "Manage Stripe test-mode Checkout, Billing Portal sessions and webhook events for a Cloud billing installation.",
+  "capabilities": [
+    "payment"
+  ]
+}
