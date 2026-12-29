@@ -1,6 +1,7 @@
 BEGIN;
 
 CREATE SCHEMA stripe_inbox;
+REVOKE ALL ON SCHEMA stripe_inbox FROM PUBLIC;
 
 CREATE TABLE stripe_inbox.incoming_events (
     livemode boolean NOT NULL,

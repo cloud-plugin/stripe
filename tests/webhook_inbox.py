@@ -1,4 +1,4 @@
-"""Exercise the actual HTTP service and a disposable local PostgreSQL 18 instance."""
+"""Exercise the actual HTTP service and a disposable local PostgreSQL 19 instance."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -66,7 +66,7 @@ def database():
     inbox_password = secrets.token_hex(18)
     container = run(
         "docker", "run", "--rm", "-d", "--publish", "127.0.0.1::5432",
-        "--env", "POSTGRES_PASSWORD", "postgres:18-alpine",
+        "--env", "POSTGRES_PASSWORD", "postgres:19.0-alpine",
         env={**os.environ, "POSTGRES_PASSWORD": bootstrap_password},
     )
     try:

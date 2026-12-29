@@ -378,7 +378,7 @@ SPITZLI_CLOUD_SOURCE=../cloud-stripe-operator python3 tests/operator_billing.py
 SPITZLI_BILLING_SOURCE=../cloud-plugin-billing SPITZLI_CLOUD_SOURCE=../cloud-stripe-operator python3 tests/operator_billing.py
 ```
 
-The Python tests create disposable local PostgreSQL 18 containers. The
+The Python tests create disposable local PostgreSQL 19 containers. The
 operator test also runs the ignored Rust roundtrip with a local Stripe
 fixture. Setting SPITZLI_CLOUD_SOURCE adds a Bun test with the actual Cloud
 operator, a fixture identity and the plugin process. No Stripe account is

@@ -11,7 +11,7 @@ CREATE TABLE stripe_inbox.attempts (
   account text NOT NULL,
   operation text NOT NULL,
   attempt_key text NOT NULL,
-  request jsonb NOT NULL,
+  request jsonb NOT NULL CHECK (jsonb_typeof(request)='object'),
   created_at timestamptz NOT NULL DEFAULT now(),
   session_id text,
   PRIMARY KEY (account, operation, attempt_key)
